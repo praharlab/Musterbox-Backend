@@ -24,9 +24,6 @@ const UserTracking = require('../models/tracking');
 const Department = require('../models/department');
 const BranchMaster = require('../models/branchMaster');
 const path = require('path');
-const dotenv = require('dotenv').config({
-  path: path.resolve(__dirname, '../.env'),
-});
 const Shift = require('../models/shift');
 const ShiftTIme = require('../models/shiftTime');
 const salaryIncrement = require('../models/salaryIncrement');
@@ -23196,7 +23193,7 @@ exports.form16Report = async (req, res, next) => {
     const finalData = {
       ...data,
       ...incometaxdata,
-      url: `${dotenv.parsed.APIURL}css/assets/form16HeaderImage.png`,
+      url: `${process.env.APIURL || ''}css/assets/form16HeaderImage.png`,
     };
 
     const getTemplate = () => {

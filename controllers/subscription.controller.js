@@ -180,7 +180,7 @@ exports.postAddSubscription = async (req, res, next) => {
           {
             roleName: 'Admin',
             roleType: 'companyWise',
-            companyAccessType: 'ownPlusChildCompany',
+            companyAccessType: 'ownCompany',
             companyMasterID: companyMasterID,
             createBy: req.userDetails.userMasterId,
             createByIp: req.userDetails.userIpAddress,
@@ -218,7 +218,7 @@ exports.postAddSubscription = async (req, res, next) => {
           {
             roleName: 'Employee',
             roleType: 'companyWise',
-            companyAccessType: 'ownPlusChildCompany',
+            companyAccessType: 'ownCompany',
             companyMasterID: companyMasterID,
             createBy: req.userDetails.userMasterId,
             createByIp: req.userDetails.userIpAddress,
@@ -448,10 +448,13 @@ exports.poststatuschange = async (req, res, next) => {
 
 exports.getSubscriptionPlanExpiration = async (req, res, next) => {
   try {
+    const requestedCompanyMasterID =
+      (req.query && req.query.companyMasterID) ||
+      (req.body && req.body.companyMasterID);
     const companyMasterId =
-      +req.userDetails.parentCompanyMasterId == 0
-        ? +req.userDetails.companyMasterId
-        : +req.userDetails.parentCompanyMasterId;
+      Number(req.userDetails.admin) === 2 && requestedCompanyMasterID
+        ? Number(requestedCompanyMasterID)
+        : Number(req.userDetails.companyMasterId);
 
     if (!companyMasterId) {
       return res.status(200).json({
@@ -471,7 +474,11 @@ exports.AssignWeekOffHoliday = async (req, res, next) => {
   try {
     const allParentCompany = await companyMaster.findAll({
       raw: true,
-      where: { parentCompanyMasterID: 0, status: 1 },
+      where: {
+        companyMasterID: req.userDetails.companyMasterId,
+        parentCompanyMasterID: 0,
+        status: 1,
+      },
     });
     return res.status(200).json({
       status: 200,
@@ -489,7 +496,7 @@ exports.getActiveSubscription = async (req, res, next) => {
 
     const getDataActive = await companyMaster.findOne({
       where: {
-        [Sequelize.Op.or]: [{ companyMasterID }],
+        companyMasterID,
       },
       attributes: ['companyName', 'parentCompanyMasterID'],
     });

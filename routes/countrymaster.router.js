@@ -7,6 +7,7 @@ const bodyParser = require('body-parser');
 const path = require('path');
 const fs = require('fs');
 const { verifyToken } = require('../middleware/tokenverify');
+const requirePlatformSuperAdmin = require('../middleware/requirePlatformSuperAdmin');
 
 router.use(bodyParser.json());
 
@@ -26,10 +27,16 @@ let upload = multer({
   limits: { fileSize: 1024 * 1024 * 1024 * 1024 },
 });
 
-router.post('/v1/add', verifyToken, countryMasterController.postAddCountry); // save data
+router.post(
+  '/v1/add',
+  verifyToken,
+  requirePlatformSuperAdmin,
+  countryMasterController.postAddCountry
+); // save data
 router.post(
   '/v1/addfile',
   verifyToken,
+  requirePlatformSuperAdmin,
   upload.single('file'),
   countryMasterController.postImportData
 ); // save data
@@ -38,16 +45,19 @@ router.get('/v1/getbyid/:id', countryMasterController.getCountryById); //get by 
 router.post(
   '/v1/updatebyid',
   verifyToken,
+  requirePlatformSuperAdmin,
   countryMasterController.postUpdateCountry
 ); //update country data
 router.post(
   '/v1/deletebyid',
   verifyToken,
+  requirePlatformSuperAdmin,
   countryMasterController.postDeleteCountryById
 ); //delete by id
 router.post(
   '/v1/statuschanges',
   verifyToken,
+  requirePlatformSuperAdmin,
   countryMasterController.poststatuschange
 ); //status change
 module.exports = router;

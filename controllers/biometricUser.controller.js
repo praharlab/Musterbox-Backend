@@ -10,6 +10,19 @@ const axios = require('axios');
 const { isArray } = require('lodash');
 const EmployeeJoiningDetails = require('../models/employeeJoiningDetails');
 const pako = require('pako');
+const {
+  getUpstreamTimeoutMs,
+  controlledUpstreamError,
+} = require('../utils/biometricSecurity');
+
+function biometricHttpConfig() {
+  return {
+    timeout: getUpstreamTimeoutMs(),
+    maxRedirects: 0,
+    maxContentLength: 5 * 1024 * 1024,
+    maxBodyLength: 5 * 1024 * 1024,
+  };
+}
 
 exports.postadd = async (req, res, next) => {
   try {
@@ -111,7 +124,7 @@ exports.postadd = async (req, res, next) => {
 
       const apiUrl = `http://${serverIp}:7788/setUserInfo`;
 
-      const response = await axios.post(apiUrl, postData);
+      const response = await axios.post(apiUrl, postData, biometricHttpConfig());
 
       if (response.data && response.data.status === 200) {
         await biometricUser.create(
@@ -160,34 +173,29 @@ exports.postadd = async (req, res, next) => {
           message: 'Biometric User added successfully',
         });
       } else {
-        const message =
-          response.data.message ||
-          'Something went wrong, please try after some time!';
         await transaction.rollback();
         return res.status(200).json({
           status: response.data.status || 500,
-          message: message,
+          message: 'Biometric device request failed',
         });
       }
     } catch (err) {
       await transaction.rollback();
       console.log(err);
 
+      const upstreamError = controlledUpstreamError(err);
       return res.status(200).json({
-        status: 500,
-        message: err.message
-          ? err.message
-          : 'Something went wrong please try again!',
+        status: upstreamError.statusCode === 504 ? 504 : 500,
+        message: 'Biometric device request failed',
       });
     }
   } catch (err) {
     console.log(err);
 
+    const upstreamError = controlledUpstreamError(err);
     return res.status(200).json({
-      status: 500,
-      message: err.message
-        ? err.message
-        : 'Something went wrong please try again!',
+      status: upstreamError.statusCode === 504 ? 504 : 500,
+      message: 'Biometric device request failed',
     });
   }
 };
@@ -317,7 +325,8 @@ exports.syncbiometric = async (req, res, next) => {
 
     const bioMetricStatusResponse = await axios.post(
       `http://${serverIp}:7788/bioMetricStatusWithAllUsersRoutes`,
-      { snCodes: [biometricUserSerialNo] }
+      { snCodes: [biometricUserSerialNo] },
+      biometricHttpConfig()
     );
 
     if (bioMetricStatusResponse.status !== 200) {
@@ -435,7 +444,7 @@ exports.syncbiometric = async (req, res, next) => {
       const getUserInfoWithPhotoResponse = await axios.post(
         `http://${serverIp}:7788/getUserInfoWithPhoto`,
         batchData,
-        { params: { sn: biometricUserSerialNo } }
+        { params: { sn: biometricUserSerialNo }, ...biometricHttpConfig() }
       );
 
       console.log(getUserInfoWithPhotoResponse.status, 'status------------');
@@ -563,11 +572,10 @@ exports.syncbiometric = async (req, res, next) => {
       data: compressed || [],
     });
   } catch (err) {
+    const upstreamError = controlledUpstreamError(err);
     return res.status(200).json({
-      status: 500,
-      message: err.message
-        ? err.message
-        : 'Something went wrong please try again!',
+      status: upstreamError.statusCode === 504 ? 504 : 500,
+      message: 'Biometric device request failed',
     });
   }
 };
@@ -600,7 +608,7 @@ exports.deletebiometric = async (req, res, next) => {
     const externalApiUrl = `http://${serverIp}:7788/deleteUser?sn=${biometricUserSerialNo}`;
 
     // Call the external API
-    const response = await axios.post(externalApiUrl, postData);
+    const response = await axios.post(externalApiUrl, postData, biometricHttpConfig());
 
     // Check the response from the external API
     if (response.data.status === 200) {
@@ -619,11 +627,11 @@ exports.deletebiometric = async (req, res, next) => {
     } else {
       return res.status(400).json({
         status: 400,
-        message: response.data.message,
+        message: 'Biometric device request failed',
       });
     }
   } catch (err) {
-    next(err);
+    return next(controlledUpstreamError(err));
   }
 };
 
@@ -762,7 +770,7 @@ exports.changeRecord = async (req, res, next) => {
 
       const apiUrl = `http://${serverIp}:7788/setUserInfo`;
 
-      const response = await axios.post(apiUrl, postData);
+      const response = await axios.post(apiUrl, postData, biometricHttpConfig());
 
       if (response.data && response.data.status === 200) {
         await data.save({
@@ -787,30 +795,26 @@ exports.changeRecord = async (req, res, next) => {
         await transaction.rollback();
         return res.status(200).json({
           status: response.data.status,
-          message:
-            response.data.message ||
-            'Something went wrong, please try after some time!',
+          message: 'Biometric device request failed',
         });
       }
     } catch (err) {
       console.log(err);
 
       await transaction.rollback();
+      const upstreamError = controlledUpstreamError(err);
       return res.status(200).json({
-        status: 500,
-        message: err.message
-          ? err.message
-          : 'Something went wrong please try again!',
+        status: upstreamError.statusCode === 504 ? 504 : 500,
+        message: 'Biometric device request failed',
       });
     }
   } catch (err) {
     console.log(err);
 
+    const upstreamError = controlledUpstreamError(err);
     return res.status(200).json({
-      status: 500,
-      message: err.message
-        ? err.message
-        : 'Something went wrong please try again!',
+      status: upstreamError.statusCode === 504 ? 504 : 500,
+      message: 'Biometric device request failed',
     });
   }
 };
@@ -840,7 +844,7 @@ exports.transferUser = async (req, res, next) => {
 
     const apiUrl = `http://${serverIp}:7788/transferUserRoutes`;
 
-    const response = await axios.post(apiUrl, body);
+    const response = await axios.post(apiUrl, body, biometricHttpConfig());
 
     if (response.data && response.data.status === 200) {
       const { users = [], message = [] } = response.data;
@@ -876,18 +880,17 @@ exports.transferUser = async (req, res, next) => {
       // return res.status(200).json({ status: 200, message: 'User transfered successfully', });
     }
 
-    const message =
-      response.data.message ||
-      'Something went wrong, please try after some time!';
-    return res.status(200).json({ status: 401, message: message });
+    return res.status(200).json({
+      status: 401,
+      message: 'Biometric device request failed',
+    });
   } catch (err) {
     console.log(err);
 
+    const upstreamError = controlledUpstreamError(err);
     return res.status(200).json({
-      status: 500,
-      message: err.message
-        ? err.message
-        : 'Something went wrong please try again!',
+      status: upstreamError.statusCode === 504 ? 504 : 500,
+      message: 'Biometric device request failed',
     });
   }
 };

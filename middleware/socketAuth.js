@@ -18,7 +18,13 @@ async function verifyAuthForSocket(socket, next) {
         include: companyMaster,
         nest: true,
       });
-      if (!userDetails || +userDetails.companyMaster.status !== 1)
+      if (
+        !userDetails ||
+        +userDetails.companyMaster.status !== 1 ||
+        Number(userDetails.admin) === 2 ||
+        Number(tokenData.token.tokenVersion || 0) !==
+          Number(userDetails.tokenVersion || 0)
+      )
         return next(new Error('Authentication error'));
       socket.userDetails = {
         userMasterId,

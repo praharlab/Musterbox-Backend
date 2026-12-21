@@ -1,9 +1,9 @@
-const Sequelize = require('sequelize');
 const CityMaster = require('../models/citymaster');
 const logger = require('../config/logger');
 const message = require('../response_message/message');
 const sequelize = require('../config/database');
 const StateMaster = require('../models/statemaster');
+const CountryMaster = require('../models/countrymaster');
 const fs = require('fs');
 const path = require('path');
 const readXlsxFile = require('read-excel-file/node');
@@ -46,32 +46,71 @@ exports.getAllCityData = async (req, res, next) => {
     let city_master = [];
     if (limit == '' && page == '') {
       city_master = await CityMaster.findAll({
+        attributes: ['cityMasterID', 'cityName', 'stateMasterID'],
         raw: true,
-        where: {
-          status: {
-            [Sequelize.Op.in]: [0, 1],
-          },
-        },
+        where: { status: 1 },
         order: [['cityName', 'ASC']],
-        include: 'stateMaster',
+        include: [
+          {
+            model: StateMaster,
+            attributes: ['stateMasterID', 'stateName', 'countryMasterID'],
+            where: { status: 1 },
+            required: true,
+            include: [
+              {
+                model: CountryMaster,
+                attributes: [],
+                where: { status: 1 },
+                required: true,
+              },
+            ],
+          },
+        ],
       });
     } else {
       city_master = await CityMaster.findAll({
+        attributes: ['cityMasterID', 'cityName', 'stateMasterID'],
         raw: true,
-        where: {
-          status: {
-            [Sequelize.Op.in]: [0, 1],
-          },
-        },
+        where: { status: 1 },
         order: [['cityName', 'ASC']],
         limit: limit,
         offset: offset,
-        include: 'stateMaster',
+        include: [
+          {
+            model: StateMaster,
+            attributes: ['stateMasterID', 'stateName', 'countryMasterID'],
+            where: { status: 1 },
+            required: true,
+            include: [
+              {
+                model: CountryMaster,
+                attributes: [],
+                where: { status: 1 },
+                required: true,
+              },
+            ],
+          },
+        ],
       });
     }
     const totalcount = await CityMaster.count({
-      raw: true,
-      where: { status: ['0', '1'] },
+      where: { status: 1 },
+      include: [
+        {
+          model: StateMaster,
+          attributes: [],
+          where: { status: 1 },
+          required: true,
+          include: [
+            {
+              model: CountryMaster,
+              attributes: [],
+              where: { status: 1 },
+              required: true,
+            },
+          ],
+        },
+      ],
     });
     res
       .status(200)
@@ -92,11 +131,26 @@ exports.getCityById = async (req, res, next) => {
     let get_one_data = await CityMaster.findOne({
       where: {
         cityMasterID: req.params.id,
-        status: {
-          [Sequelize.Op.in]: [0, 1],
-        },
+        status: 1,
       },
+      attributes: ['cityMasterID', 'cityName', 'stateMasterID'],
       raw: true,
+      include: [
+        {
+          model: StateMaster,
+          attributes: [],
+          where: { status: 1 },
+          required: true,
+          include: [
+            {
+              model: CountryMaster,
+              attributes: [],
+              where: { status: 1 },
+              required: true,
+            },
+          ],
+        },
+      ],
     });
     if (!get_one_data)
       res
@@ -117,8 +171,25 @@ exports.getCityById = async (req, res, next) => {
 exports.getCityBystateId = async (req, res, next) => {
   try {
     let get_one_data = await CityMaster.findAll({
-      where: { stateMasterID: req.params.id },
+      attributes: ['cityMasterID', 'cityName', 'stateMasterID'],
+      where: { stateMasterID: req.params.id, status: 1 },
       raw: true,
+      include: [
+        {
+          model: StateMaster,
+          attributes: [],
+          where: { status: 1 },
+          required: true,
+          include: [
+            {
+              model: CountryMaster,
+              attributes: [],
+              where: { status: 1 },
+              required: true,
+            },
+          ],
+        },
+      ],
     });
     if (!get_one_data)
       res

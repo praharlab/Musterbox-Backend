@@ -1,15 +1,14 @@
-const { attendancePhotobase64Topng } = require("../utils/base64Topng");
+const { writeTpMirrorImage } = require('../utils/base64Topng');
 
 exports.tpMirrorConvertImage = async (req, res, next) => {
   try {
-    // Extracting data from request body
-    const { dataUrl, fileName, filePath } = req.body;
-
-    attendancePhotobase64Topng(dataUrl, fileName, filePath);
+    const { dataUrl } = req.body;
+    const fileName = await writeTpMirrorImage(dataUrl);
     return res.status(200).json({
       status: 200,
+      data: { fileName },
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 };

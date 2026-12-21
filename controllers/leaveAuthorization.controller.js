@@ -69,6 +69,11 @@ const EmployeeWorkingArea = require('../models/employeeWorkingArea');
 const WorkingArea = require('../models/workingArea');
 const { authorizationMasterTypes } = require('../utils/dbUtils');
 const { sendEmailForLeave } = require('../middleware/sendemail');
+const {
+  canAccessLeaveRecord,
+  getAccessibleLeaveUserIds,
+  isPositiveId,
+} = require('../middleware/leaveRecordAuthorization');
 
 const notification_options = {
   priority: 'high',
@@ -91,7 +96,7 @@ exports.updateViewStatus = async (req, res, next) => {
 };
 
 exports.countPendingRequests = async (req, res, next) => {
-  let { userMasterID } = await req.body;
+  const userMasterID = req.userDetails.userMasterId;
 
   // leave
   const totalPendingleaveCount = await LeaveAuthorizationRequest.count({
@@ -104,11 +109,18 @@ exports.countPendingRequests = async (req, res, next) => {
       {
         model: UserLeave,
         where: {
+          companyMasterID: req.userDetails.companyMasterId,
           authorizationStatus: {
             [Sequelize.Op.notIn]: [3, 4],
           },
         },
-        include: [{ model: UserMaster, where: { status: 1 } }],
+        include: [
+          {
+            model: UserMaster,
+            where: { status: 1 },
+            ...accessibleUsers(req.userDetails),
+          },
+        ],
       },
     ],
   });
@@ -123,7 +135,14 @@ exports.countPendingRequests = async (req, res, next) => {
     include: [
       {
         model: UserLeave,
-        include: [{ model: UserMaster, where: { status: 1 } }],
+        where: { companyMasterID: req.userDetails.companyMasterId },
+        include: [
+          {
+            model: UserMaster,
+            where: { status: 1 },
+            ...accessibleUsers(req.userDetails),
+          },
+        ],
       },
     ],
   });
@@ -257,8 +276,12 @@ select count(*) from "expenseAuthorizations" as ea left outer join "userExpenseT
 
 exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
   try {
-    let { limit, page, startdate, enddate, userMasterID, user, status } =
-      await req.body;
+    let { limit, page, startdate, enddate, user, status } = await req.body;
+    const userMasterID = req.userDetails.userMasterId;
+    const accessibleLeaveUserIds = await getAccessibleLeaveUserIds(
+      req,
+      Array.isArray(user) ? user : []
+    );
     // let user = userMasterID;
     let offset = (page - 1) * limit;
     let auth_request = [];
@@ -273,7 +296,10 @@ exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
             { userMasterID: userMasterID },
             { authstatus: +status },
           ],
-
+          '$userLeave.companyMasterID$': req.userDetails.companyMasterId,
+          '$userLeave.userMasterID$': {
+            [Sequelize.Op.in]: accessibleLeaveUserIds,
+          },
           status: 1,
         };
       } else {
@@ -282,6 +308,10 @@ exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
             { userMasterID: userMasterID },
             { authstatus: 2 },
           ],
+          '$userLeave.companyMasterID$': req.userDetails.companyMasterId,
+          '$userLeave.userMasterID$': {
+            [Sequelize.Op.in]: accessibleLeaveUserIds,
+          },
           '$userLeave.authorizationStatus$': {
             [Sequelize.Op.notIn]: [3, 4],
           },
@@ -393,8 +423,9 @@ exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
       auth_request1 = await LeaveAuthorizationRequest.findAndCountAll({
         where: {
           [Sequelize.Op.and]: [{ userMasterID: userMasterID }],
+          '$userLeave.companyMasterID$': req.userDetails.companyMasterId,
           '$userLeave.userMasterID$': {
-            [Sequelize.Op.in]: user,
+            [Sequelize.Op.in]: accessibleLeaveUserIds,
           },
           status: 1,
         },
@@ -410,6 +441,7 @@ exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
               {
                 model: UserMaster,
                 attributes: [],
+                ...accessibleUsers(req.userDetails),
               },
             ],
           },
@@ -523,6 +555,10 @@ exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
             [Sequelize.Op.between]: [new Date(startdate), new Date(enddate)],
           },
           [Sequelize.Op.and]: [{ userMasterID: userMasterID }],
+          '$userLeave.companyMasterID$': req.userDetails.companyMasterId,
+          '$userLeave.userMasterID$': {
+            [Sequelize.Op.in]: accessibleLeaveUserIds,
+          },
           status: 1,
         },
         order: [['createdAt', 'DESC']],
@@ -536,6 +572,7 @@ exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
               {
                 model: UserMaster,
                 attributes: [],
+                ...accessibleUsers(req.userDetails),
               },
             ],
           },
@@ -641,8 +678,9 @@ exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
             { userMasterID: userMasterID },
             // { createBy: user }
           ],
+          '$userLeave.companyMasterID$': req.userDetails.companyMasterId,
           '$userLeave.userMasterID$': {
-            [Sequelize.Op.in]: user,
+            [Sequelize.Op.in]: accessibleLeaveUserIds,
           },
           status: 1,
         },
@@ -658,6 +696,7 @@ exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
               {
                 model: UserMaster,
                 attributes: [],
+                ...accessibleUsers(req.userDetails),
               },
             ],
           },
@@ -797,8 +836,12 @@ exports.viewauthorizationrequestbyuserid = async (req, res, next) => {
 
 exports.listLeaveAuthRequest = async (req, res, next) => {
   try {
-    const { limit, page, startdate, enddate, userMasterID, user, status } =
-      req.body;
+    const { limit, page, startdate, enddate, user, status } = req.body;
+    const userMasterID = req.userDetails.userMasterId;
+    const accessibleLeaveUserIds = await getAccessibleLeaveUserIds(
+      req,
+      Array.isArray(user) ? user : []
+    );
 
     const paginateCondition =
       page && limit ? { offset: (page - 1) * limit, limit } : {};
@@ -806,6 +849,10 @@ exports.listLeaveAuthRequest = async (req, res, next) => {
     const condition = {
       status: 1,
       userMasterID,
+      '$userLeave.companyMasterID$': req.userDetails.companyMasterId,
+      '$userLeave.userMasterID$': {
+        [Sequelize.Op.in]: accessibleLeaveUserIds,
+      },
       '$userLeave.status$': 1,
     };
 
@@ -819,7 +866,7 @@ exports.listLeaveAuthRequest = async (req, res, next) => {
 
     if (user && user.length > 0) {
       condition['$userLeave.userMasterID$'] = {
-        [Sequelize.Op.in]: user,
+        [Sequelize.Op.in]: accessibleLeaveUserIds,
       };
     }
 
@@ -892,8 +939,12 @@ exports.listLeaveAuthRequest = async (req, res, next) => {
 
 exports.listLeaveAuthRequestNew = async (req, res, next) => {
   try {
-    const { limit, page, startdate, enddate, userMasterID, user, status } =
-      req.body;
+    const { limit, page, startdate, enddate, user, status } = req.body;
+    const userMasterID = req.userDetails.userMasterId;
+    const accessibleLeaveUserIds = await getAccessibleLeaveUserIds(
+      req,
+      Array.isArray(user) ? user : []
+    );
     const filterDate = asiaKolkataDateTime(new Date()).slice(0, 10);
 
     const paginateCondition =
@@ -902,6 +953,10 @@ exports.listLeaveAuthRequestNew = async (req, res, next) => {
     const condition = {
       status: 1,
       userMasterID,
+      '$userLeave.companyMasterID$': req.userDetails.companyMasterId,
+      '$userLeave.userMasterID$': {
+        [Sequelize.Op.in]: accessibleLeaveUserIds,
+      },
       '$userLeave.status$': 1,
     };
 
@@ -915,7 +970,7 @@ exports.listLeaveAuthRequestNew = async (req, res, next) => {
 
     if (user && user.length > 0) {
       condition['$userLeave.userMasterID$'] = {
-        [Sequelize.Op.in]: user,
+        [Sequelize.Op.in]: accessibleLeaveUserIds,
       };
     }
 
@@ -1193,8 +1248,12 @@ exports.listLeaveAuthRequestNew = async (req, res, next) => {
 
 exports.listOutdoorDutyAuthRequest = async (req, res, next) => {
   try {
-    const { limit, page, startdate, enddate, userMasterID, user, status } =
-      req.body;
+    const { limit, page, startdate, enddate, user, status } = req.body;
+    const userMasterID = req.userDetails.userMasterId;
+    const accessibleLeaveUserIds = await getAccessibleLeaveUserIds(
+      req,
+      Array.isArray(user) ? user : []
+    );
     const filterDate = asiaKolkataDateTime(new Date()).slice(0, 10);
     const paginateCondition =
       page && limit ? { offset: (page - 1) * limit, limit } : {};
@@ -1202,6 +1261,10 @@ exports.listOutdoorDutyAuthRequest = async (req, res, next) => {
     const condition = {
       status: 1,
       userMasterID,
+      '$userLeave.companyMasterID$': req.userDetails.companyMasterId,
+      '$userLeave.userMasterID$': {
+        [Sequelize.Op.in]: accessibleLeaveUserIds,
+      },
       '$userLeave.status$': 1,
     };
 
@@ -1215,7 +1278,7 @@ exports.listOutdoorDutyAuthRequest = async (req, res, next) => {
 
     if (user && user.length > 0) {
       condition['$userLeave.userMasterID$'] = {
-        [Sequelize.Op.in]: user,
+        [Sequelize.Op.in]: accessibleLeaveUserIds,
       };
     }
 
@@ -1505,7 +1568,104 @@ exports.authorizationacceptreject = async (req, res, next) => {
       pendingUser = [],
       acceptedUser = [];
 
+    if (!isPositiveId(AuthorizationRequestId)) {
+      return res.status(400).json({ msg: 'Invalid authorization request ID' });
+    }
+
+    if (
+      Number(authstatus) !== Rejected &&
+      Number(authstatus) !== Accepted
+    ) {
+      return res.status(400).json({ msg: 'Invalid authorization status' });
+    }
+
+    const authRequest = await LeaveAuthorizationRequest.findOne({
+      where: {
+        AuthorizationRequestId,
+        userMasterID: createBy,
+        TableName: 'userLeaves',
+        status: 1,
+        authstatus: 2,
+      },
+    });
+    if (!authRequest || (ReferenceID && Number(ReferenceID) !== Number(authRequest.ReferenceID))) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
+    ReferenceID = authRequest.ReferenceID;
+    const authorizedLeave = await UserLeave.findOne({
+      where: {
+        UserLeaveApplicationID: ReferenceID,
+        companyMasterID: req.userDetails.companyMasterId,
+        status: 1,
+        authorizationStatus: [0, 1, 2],
+      },
+    });
+    if (
+      !(await canAccessLeaveRecord(req, authorizedLeave, {
+        allowAssignedApprover: true,
+      }))
+    ) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const leaveType = await HrLeaveTypes.findOne({
+      where: {
+        LeaveTranId: authorizedLeave.LeaveTranId,
+        status: 1,
+      },
+      attributes: ['LeaveID'],
+    });
+    if (!leaveType || Number(leaveType.LeaveID) === 25) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
     if (authstatus != Rejected) {
+      if (!Array.isArray(leavetransaction) || leavetransaction.length === 0) {
+        return res.status(400).json({ msg: 'Leave approval details are required' });
+      }
+
+      const applicant = await UserMaster.findOne({
+        where: {
+          userMasterID: authorizedLeave.userMasterID,
+          companyMasterId: authorizedLeave.companyMasterID,
+          status: 1,
+        },
+        attributes: ['userMasterID'],
+      });
+      const invalidTransaction = leavetransaction.some((item) => {
+        const leaveDate = new Date(item.date);
+        return (
+          Number(item.ReferenceID) !== Number(ReferenceID) ||
+          Number(item.userMasterID) !== Number(authorizedLeave.userMasterID) ||
+          Number.isNaN(leaveDate.getTime()) ||
+          leaveDate < new Date(`${authorizedLeave.FromDate}T00:00:00`) ||
+          leaveDate > new Date(`${authorizedLeave.ToDate}T23:59:59`)
+        );
+      });
+      const invalidDayAmount = leavetransaction.some((item) => {
+        const days = Number(item.days || 0);
+        const days1 = Number(item.days1 || 0);
+        return (
+          !Number.isFinite(days) ||
+          days < 0 ||
+          !Number.isFinite(days1) ||
+          days1 < 0
+        );
+      });
+      const approvalDays = leavetransaction.reduce(
+        (total, item) => total + Number(item.days || 0) + Number(item.days1 || 0),
+        0
+      );
+      if (
+        !applicant ||
+        invalidTransaction ||
+        invalidDayAmount ||
+        !Number.isFinite(approvalDays) ||
+        Math.abs(approvalDays - Number(authorizedLeave.LeaveDays)) > 0.001
+      ) {
+        return res.status(403).json({ msg: 'Authorization Denied!' });
+      }
+
       const allDates = [...leavetransaction]
         .sort((a, b) => new Date(a.date) - new Date(b.date))
         .map((e) => e.date);
@@ -1650,7 +1810,7 @@ exports.authorizationacceptreject = async (req, res, next) => {
     // Change Auth Status of request
     await sequelize.transaction(async (t) => {
       // Update Authorization Request
-      await LeaveAuthorizationRequest.update(
+      const [updatedRequestCount] = await LeaveAuthorizationRequest.update(
         {
           viewstatus: 0,
           authstatus: authstatus,
@@ -1658,10 +1818,22 @@ exports.authorizationacceptreject = async (req, res, next) => {
           rejectionRemarks: rejectionRemarks ? rejectionRemarks : null,
         },
         {
-          where: { AuthorizationRequestId: AuthorizationRequestId },
+          where: {
+            AuthorizationRequestId: authRequest.AuthorizationRequestId,
+            userMasterID: createBy,
+            ReferenceID: authorizedLeave.UserLeaveApplicationID,
+            TableName: 'userLeaves',
+            status: 1,
+            authstatus: 2,
+          },
           transaction: t,
         }
       );
+      if (updatedRequestCount !== 1) {
+        const error = new Error('Authorization request is no longer pending');
+        error.statusCode = 409;
+        throw error;
+      }
 
       // Find User Leave
       let user_leave = await UserLeave.findOne({
@@ -2859,10 +3031,32 @@ exports.acceptRejectOutdoorDuty = async (req, res, next) => {
     const createBy = req.userDetails.userMasterId;
     const createByIp = req.userDetails.userIpAddress;
 
+    if (!isPositiveId(AuthorizationRequestId)) {
+      await transaction.rollback();
+      return res.status(400).json({ msg: 'Invalid authorization request ID' });
+    }
+
+    if (Number(authstatus) !== 0 && Number(authstatus) !== 1) {
+      await transaction.rollback();
+      return res.status(400).json({ msg: 'Invalid authorization status' });
+    }
+
     const authRequest = await LeaveAuthorizationRequest.findOne({
-      where: { AuthorizationRequestId },
+      where: {
+        AuthorizationRequestId,
+        userMasterID: createBy,
+        TableName: 'userLeaves',
+        status: 1,
+        authstatus: 2,
+      },
       transaction,
-      include: [{ required: true, model: UserLeave }],
+      include: [
+        {
+          required: true,
+          model: UserLeave,
+          where: { status: 1, authorizationStatus: [0, 1, 2] },
+        },
+      ],
     });
 
     if (!authRequest) {
@@ -2875,6 +3069,26 @@ exports.acceptRejectOutdoorDuty = async (req, res, next) => {
     const ReferenceID = authRequest.ReferenceID;
     const outdoorDuty = authRequest.userLeave;
     const userMasterID = authRequest.userLeave.userMasterID;
+    if (
+      !(await canAccessLeaveRecord(req, outdoorDuty, {
+        allowAssignedApprover: true,
+      }))
+    ) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const outdoorLeaveType = await HrLeaveTypes.findOne({
+      where: {
+        LeaveTranId: outdoorDuty.LeaveTranId,
+        status: 1,
+      },
+      attributes: ['LeaveID'],
+      transaction,
+    });
+    if (!outdoorLeaveType || Number(outdoorLeaveType.LeaveID) !== 25) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
 
     const start = new Date(authRequest.userLeave.FromDate);
     const end = new Date(authRequest.userLeave.ToDate);
@@ -3224,7 +3438,7 @@ exports.acceptRejectOutdoorDuty = async (req, res, next) => {
       }
     }
 
-    await LeaveAuthorizationRequest.update(
+    const [updatedRequestCount] = await LeaveAuthorizationRequest.update(
       {
         viewstatus: 0,
         authstatus: authstatus,
@@ -3233,10 +3447,22 @@ exports.acceptRejectOutdoorDuty = async (req, res, next) => {
         rejectionRemarks: rejectionRemarks ? rejectionRemarks : null,
       },
       {
-        where: { AuthorizationRequestId: AuthorizationRequestId },
+        where: {
+          AuthorizationRequestId: authRequest.AuthorizationRequestId,
+          userMasterID: createBy,
+          ReferenceID,
+          TableName: 'userLeaves',
+          status: 1,
+          authstatus: 2,
+        },
         transaction,
       }
     );
+    if (updatedRequestCount !== 1) {
+      const error = new Error('Authorization request is no longer pending');
+      error.statusCode = 409;
+      throw error;
+    }
 
     const data = {
       screen: 'outDoorDutyAuth',
@@ -3706,10 +3932,38 @@ exports.checkapi = async (req, res, next) => {
 exports.leavedetails = async (req, res, next) => {
   try {
     const filterDate = asiaKolkataDateTime(new Date()).slice(0, 10);
+    const leaveForAccess = await UserLeave.findOne({
+      where: {
+        UserLeaveApplicationID: req.params.id,
+        companyMasterID: req.userDetails.companyMasterId,
+      },
+    });
+
+    let canReadLeave = await canAccessLeaveRecord(req, leaveForAccess);
+    if (!canReadLeave && leaveForAccess) {
+      const assignedRequest = await LeaveAuthorizationRequest.findOne({
+        where: {
+          ReferenceID: leaveForAccess.UserLeaveApplicationID,
+          userMasterID: req.userDetails.userMasterId,
+          TableName: 'userLeaves',
+          status: 1,
+        },
+      });
+      canReadLeave =
+        Boolean(assignedRequest) &&
+        (await canAccessLeaveRecord(req, leaveForAccess, {
+          allowAssignedApprover: true,
+        }));
+    }
+
+    if (!canReadLeave) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
 
     let get_one_data = await UserLeave.findOne({
       where: {
         UserLeaveApplicationID: req.params.id,
+        companyMasterID: req.userDetails.companyMasterId,
       },
       include: [
         {
@@ -5083,26 +5337,57 @@ exports.leavecancellist = async (req, res, next) => {
 
 exports.leavecancel = async (req, res, next) => {
   try {
-    let { userLeaveTransactionID, LeaveCancelRemark, updateBy, userMasterID } =
-      await req.body;
+    const { userLeaveTransactionID, LeaveCancelRemark } = req.body;
+    if (!isPositiveId(userLeaveTransactionID)) {
+      return res.status(400).json({ msg: 'Invalid leave transaction ID' });
+    }
+    const userLeaveTransaction = await userleavetransaction.findOne({
+      where: {
+        userLeaveTransactionID,
+        status: 1,
+      },
+    });
+    const user_leave = userLeaveTransaction
+      ? await UserLeave.findOne({
+          where: {
+            UserLeaveApplicationID: userLeaveTransaction.ReferenceID,
+            companyMasterID: req.userDetails.companyMasterId,
+            status: 1,
+          },
+        })
+      : null;
 
-    let change_data = await sequelize.transaction(async (t) => {
-      let update_leave = await userleavetransaction.update(
+    if (!(await canAccessLeaveRecord(req, user_leave))) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
+    await sequelize.transaction(async (t) => {
+      const [updatedCount] = await userleavetransaction.update(
         {
           LeaveCancelRemark: LeaveCancelRemark,
           status: 10,
-          updateBy,
+          updateBy: req.userDetails.userMasterId,
         },
         {
-          where: { userLeaveTransactionID: userLeaveTransactionID },
+          where: {
+            userLeaveTransactionID,
+            ReferenceID: user_leave.UserLeaveApplicationID,
+            status: 1,
+          },
           transaction: t,
         }
       );
+      if (updatedCount !== 1) {
+        const error = new Error('Leave transaction is no longer active');
+        error.statusCode = 409;
+        throw error;
+      }
     });
 
-    user = await UserMaster.findOne({
+    const user = await UserMaster.findOne({
       where: {
-        userMasterID: userMasterID,
+        userMasterID: user_leave.userMasterID,
+        companyMasterId: req.userDetails.companyMasterId,
       },
     });
 
@@ -5114,7 +5399,7 @@ exports.leavecancel = async (req, res, next) => {
       const data = {
         screen: 'leave',
       };
-      await sendNotification(userMasterID, notification, data);
+      await sendNotification(user.userMasterID, notification, data);
     }
 
     res.status(200).json({

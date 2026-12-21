@@ -1,4 +1,3 @@
-const Sequelize = require('sequelize');
 const StateMaster = require('../models/statemaster');
 const logger = require('../config/logger');
 const message = require('../response_message/message');
@@ -47,32 +46,57 @@ exports.getAllStateData = async (req, res, next) => {
     let state_master = [];
     if (limit == '' && page == '') {
       state_master = await StateMaster.findAll({
+        attributes: [
+          'stateMasterID',
+          'stateName',
+          'stateCode',
+          'countryMasterID',
+        ],
         raw: true,
-        where: {
-          status: {
-            [Sequelize.Op.in]: [0, 1],
-          },
-        },
+        where: { status: 1 },
         order: [['stateName', 'ASC']],
-        include: 'countryMaster',
+        include: [
+          {
+            model: CountryMaster,
+            attributes: ['countryMasterID', 'countryName'],
+            where: { status: 1 },
+            required: true,
+          },
+        ],
       });
     } else {
       state_master = await StateMaster.findAll({
+        attributes: [
+          'stateMasterID',
+          'stateName',
+          'stateCode',
+          'countryMasterID',
+        ],
         raw: true,
-        where: {
-          status: {
-            [Sequelize.Op.in]: [0, 1],
-          },
-        },
+        where: { status: 1 },
         order: [['stateName', 'ASC']],
         limit: limit,
         offset: offset,
-        include: 'countryMaster',
+        include: [
+          {
+            model: CountryMaster,
+            attributes: ['countryMasterID', 'countryName'],
+            where: { status: 1 },
+            required: true,
+          },
+        ],
       });
     }
     const totalcount = await StateMaster.count({
-      raw: true,
-      where: { status: ['0', '1'] },
+      where: { status: 1 },
+      include: [
+        {
+          model: CountryMaster,
+          attributes: [],
+          where: { status: 1 },
+          required: true,
+        },
+      ],
     });
 
     res
@@ -94,11 +118,23 @@ exports.getStateById = async (req, res, next) => {
     let get_one_data = await StateMaster.findOne({
       where: {
         stateMasterID: req.params.id,
-        status: {
-          [Sequelize.Op.in]: [0, 1],
-        },
+        status: 1,
       },
+      attributes: [
+        'stateMasterID',
+        'stateName',
+        'stateCode',
+        'countryMasterID',
+      ],
       raw: true,
+      include: [
+        {
+          model: CountryMaster,
+          attributes: [],
+          where: { status: 1 },
+          required: true,
+        },
+      ],
     });
 
     if (!get_one_data)
@@ -123,8 +159,22 @@ exports.getStateById = async (req, res, next) => {
 exports.getStateBycountryid = async (req, res, next) => {
   try {
     let get_one_data = await StateMaster.findAll({
-      where: { countryMasterID: req.params.id },
+      attributes: [
+        'stateMasterID',
+        'stateName',
+        'stateCode',
+        'countryMasterID',
+      ],
+      where: { countryMasterID: req.params.id, status: 1 },
       raw: true,
+      include: [
+        {
+          model: CountryMaster,
+          attributes: [],
+          where: { status: 1 },
+          required: true,
+        },
+      ],
     });
 
     if (!get_one_data)

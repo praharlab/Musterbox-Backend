@@ -15,6 +15,7 @@ const sql = require("mssql");
 const EmployeeJoiningDetails = require("../models/employeeJoiningDetails");
 const { userAttributes } = require("../utils/commonVars");
 const { generateExcel } = require("../utils/exportData");
+const { getUpstreamTimeoutMs } = require("../utils/biometricSecurity");
 /**
  * save biometric_integration data.
  *
@@ -115,7 +116,11 @@ exports.getAllBiometricIntegration = async (req, res, next) => {
   try {
     const { limit, page, searchQuery } = req.body;
 
-    const condition = {};
+    const condition = {
+      companyMasterID:
+        req.userDetails.accessibleCompanies ||
+        [req.userDetails.companyMasterId],
+    };
     condition.status = 1;
     if (searchQuery)
       condition[Sequelize.Op.or] = [
@@ -163,15 +168,23 @@ exports.getAllBiometricIntegration = async (req, res, next) => {
 
 exports.getBiometricIntegrationById = async (req, res, next) => {
   try {
+    const accessibleCompanies =
+      req.userDetails.accessibleCompanies || [req.userDetails.companyMasterId];
     let get_one_data = await BiometricIntegration.findOne({
       where: {
         biometricIntegrationID: req.params.id,
+        companyMasterID: accessibleCompanies,
         status: {
           [Sequelize.Op.in]: [0, 1],
         },
       },
       raw: true,
     });
+
+    if (!get_one_data)
+      return res
+        .status(404)
+        .json({ status: 404, message: message.usermessage.deletedrecord });
 
     let changeAllData = 0;
     for (let i = 0; i < get_one_data.biometricSerialNo.length; i++) {
@@ -213,11 +226,7 @@ exports.getBiometricIntegrationById = async (req, res, next) => {
       }
     }
 
-    if (!get_one_data)
-      res
-        .status(200)
-        .json({ status: 200, message: message.usermessage.deletedrecord });
-    res
+    return res
       .status(200)
       .json({ status: 200, data: get_one_data, changeAllData: changeAllData });
   } catch (err) {
@@ -790,7 +799,12 @@ exports.checkBiometricStatus = async (req, res, next) => {
 
     let status, response;
     try {
-      response = await axios.post(urlstatus, requestBody, { timeout: 5000 });
+      response = await axios.post(urlstatus, requestBody, {
+        timeout: getUpstreamTimeoutMs(),
+        maxRedirects: 0,
+        maxContentLength: 5 * 1024 * 1024,
+        maxBodyLength: 5 * 1024 * 1024,
+      });
     } catch (err) {
       return res.status(200).json({
         status: 401,

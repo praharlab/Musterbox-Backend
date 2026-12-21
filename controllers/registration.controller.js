@@ -31,6 +31,14 @@ const Shift = require('../models/shift');
 const EmployeeShift = require('../models/employeeShift');
 const LeadMaster = require('../models/leadMaster');
 const Task_Stages = require('../models/tasks_stages');
+const ProductMaster = require('../models/productMaster');
+const {
+  getDefaultProductMasterID,
+  validateProductMaster,
+} = require('../config/productConfiguration');
+const {
+  buildRolePermissionEntries,
+} = require('../utils/registrationPermissions');
 
 async function addHRSalaryFields(
   companyMasterID,
@@ -173,11 +181,7 @@ async function addHRSalaryFields(
     }
   );
 
-  await HRSalaryFields.bulkCreate(mainarray, { transaction })
-    .then(() => {})
-    .catch((error) => {
-      console.log(error);
-    });
+  await HRSalaryFields.bulkCreate(mainarray, { transaction });
 }
 
 async function addHRLeaveTypes(
@@ -254,11 +258,7 @@ async function addHRLeaveTypes(
     }
   );
 
-  await HRLeaveTypes.bulkCreate(mainarray2, { transaction })
-    .then(() => {})
-    .catch((error) => {
-      console.log(error);
-    });
+  await HRLeaveTypes.bulkCreate(mainarray2, { transaction });
 }
 async function addTaskStages(
   companyMasterID,
@@ -279,13 +279,9 @@ async function addTaskStages(
       companyMasterID: companyMasterID,
       createBy,
       createByIp,
-    },
+    }
   );
-  await Task_Stages.bulkCreate(mainarray3, { transaction })
-    .then(() => {})
-    .catch((error) => {
-      console.log(error);
-    });
+  await Task_Stages.bulkCreate(mainarray3, { transaction });
 }
 async function addIncentivetype(
   companyMasterID,
@@ -315,11 +311,7 @@ async function addIncentivetype(
   ];
 
   // Attendance Bonus Data && Food Allowance
-  await Incentivetype.bulkCreate(AddIncentiveTypes, { transaction })
-    .then(() => {})
-    .catch((error) => {
-      console.log(error);
-    });
+  await Incentivetype.bulkCreate(AddIncentiveTypes, { transaction });
 }
 
 async function addBranchData(
@@ -602,6 +594,15 @@ exports.postRegisterCompany = async (req, res, next) => {
       leadMasterID,
     } = req.body;
 
+    const productMasterID = getDefaultProductMasterID();
+    const productMaster = validateProductMaster(
+      await ProductMaster.findOne({
+        where: { productMasterID },
+        transaction,
+      }),
+      productMasterID
+    );
+
     let companyLogo = '';
     let employeeCodePattern;
     let employeeCodeType = null;
@@ -611,7 +612,19 @@ exports.postRegisterCompany = async (req, res, next) => {
     let authorizedSignature = '';
     let parentCompanyMasterID = 0;
     let companyTypeid = 5;
-    let createBy = 4;
+    let createBy = null;
+
+    const salt = await bcrypt.genSalt(10);
+    const mobile_number = await UserMaster.findAll({
+      where: { userNumber: userNumber, status: 1 },
+    });
+    if (mobile_number.length > 0) {
+      await transaction.rollback();
+      return res.status(200).json({
+        status: 401,
+        message: message.usermessage.mobilealreadyexist,
+      });
+    }
 
     const addCompany = await companyMaster.create(
       {
@@ -637,14 +650,47 @@ exports.postRegisterCompany = async (req, res, next) => {
       },
       { transaction }
     );
-
     const companyMasterId = addCompany.companyMasterID;
-    let productMasterID = 9;
+
+    const passwordHash = bcrypt.hashSync(password, salt);
+    let displayName = firstName + middleName ? middleName : '' + lastName;
+    let photo = '';
+    let resetpassword = 0;
+    let maratialStatus = null;
+    let physicalDisability = null;
+    let isonboarding = null;
+    const addUserMaster = await UserMaster.create(
+      {
+        firstName,
+        middleName: middleName ? middleName : null,
+        lastName,
+        displayName,
+        userNumber,
+        photo,
+        gender,
+        dob,
+        maratialStatus,
+        physicalDisability,
+        isonboarding,
+        companyMasterId: companyMasterId,
+        password: passwordHash,
+        email: email,
+        admin: 0,
+        resetpassword,
+        createBy: null,
+        createByIp,
+      },
+      { transaction }
+    );
+    const userMasterId = addUserMaster.userMasterID;
+    createBy = userMasterId;
+    await addCompany.update({ createBy }, { transaction });
+
     let startDate = new Date();
     let endDate = new Date(startDate);
     endDate.setFullYear(endDate.getFullYear() + 1);
-    let totalUser = 100;
-    let totalTracking = 0;
+    const totalUser = productMaster.totalUser;
+    const totalTracking = productMaster.totalTracking;
     const addSubcscribePlan = await subscriptionPlan.create(
       {
         companyMasterID: companyMasterId,
@@ -693,22 +739,36 @@ exports.postRegisterCompany = async (req, res, next) => {
       );
     }
 
-    const totalPermission = await ProductPermission.findAll({
+    const productPermissions = await ProductPermission.findAll({
       raw: true,
       where: {
-        productMasterID: productMasterID,
+        productMasterID,
         status: 1,
       },
-      group: ['formMasterID'],
-      attributes: ['formMasterID'],
+      attributes: ['formMasterID', 'operationID', 'status'],
+      transaction,
     });
-    const totalPermissionID = totalPermission.map((item) => item.formMasterID);
-    let forms = await FormMaster.findAll({
-      where: {
-        status: 1,
-        formMasterID: totalPermissionID,
-      },
-    });
+    const totalPermissionID = [
+      ...new Set(productPermissions.map((item) => item.formMasterID)),
+    ];
+    const forms = totalPermissionID.length
+      ? await FormMaster.findAll({
+          where: {
+            status: 1,
+            formMasterID: totalPermissionID,
+          },
+          transaction,
+        })
+      : [];
+    if (!productPermissions.length) {
+      logger.warn(
+        `No active product permissions found for product master ${productMasterID} during company registration.`
+      );
+    } else if (!forms.length) {
+      logger.warn(
+        `Product master ${productMasterID} has no permissions associated with active forms during company registration.`
+      );
+    }
     let adminRoleMasterID;
 
     // Admin Role
@@ -717,7 +777,7 @@ exports.postRegisterCompany = async (req, res, next) => {
       {
         roleName: 'Admin',
         roleType: roleType.COMPANY_WISE,
-        companyAccessType: companyAccessType.OWN_PLUS_CHILD_COMPANY,
+        companyAccessType: companyAccessType.OWN_COMPANY,
         companyMasterID: companyMasterId,
         createBy,
         createByIp,
@@ -726,44 +786,28 @@ exports.postRegisterCompany = async (req, res, next) => {
     );
     adminRoleMasterID = insertAdminRole.roleMasterID;
 
-    for (var i = 0; i < forms.length; i++) {
-      const totaloperation = await ProductPermission.findAll({
-        raw: true,
-        where: {
-          productMasterID: productMasterID,
-          formMasterID: forms[i].formMasterID,
-          status: 1,
-        },
-      });
-
-      for (var j = 0; j < totaloperation.length; j++) {
-        let givenright = {
-          roleMasterID: insertAdminRole.roleMasterID,
-          formMasterID: forms[i].formMasterID,
-          operationID: totaloperation[j].operationID,
-          createBy: createBy,
-          createByIp: createByIp,
-        };
-        allrights.push(givenright);
-      }
-    }
+    allrights = buildRolePermissionEntries(
+      productPermissions,
+      forms,
+      insertAdminRole.roleMasterID,
+      createBy,
+      createByIp
+    );
 
     await RolePermission.bulkCreate(allrights, { transaction });
 
     // Employee Role
-    forms = await FormMaster.findAll({
-      where: {
-        status: 1,
-        defaultRight: true,
-        formMasterID: totalPermissionID,
-      },
-    });
-    allrights = [];
+    const employeeForms = forms.filter((form) => form.defaultRight === true);
+    if (forms.length && !employeeForms.length) {
+      logger.warn(
+        `Product master ${productMasterID} has no active defaultRight forms for the Employee role.`
+      );
+    }
     const insertEmployeeRole = await RoleMaster.create(
       {
         roleName: 'Employee',
         roleType: roleType.COMPANY_WISE,
-        companyAccessType: companyAccessType.OWN_PLUS_CHILD_COMPANY,
+        companyAccessType: companyAccessType.OWN_COMPANY,
         companyMasterID: companyMasterId,
         createBy,
         createByIp,
@@ -771,157 +815,108 @@ exports.postRegisterCompany = async (req, res, next) => {
       { hooks: false, transaction }
     );
 
-    for (var i = 0; i < forms.length; i++) {
-      const totaloperation = await ProductPermission.findAll({
-        raw: true,
-        where: {
-          productMasterID: productMasterID,
-          formMasterID: forms[i].formMasterID,
-          status: 1,
-        },
-      });
-
-      for (var j = 0; j < totaloperation.length; j++) {
-        let givenright = {
-          roleMasterID: insertEmployeeRole.roleMasterID,
-          formMasterID: forms[i].formMasterID,
-          operationID: totaloperation[j].operationID,
-          createBy: createBy,
-          createByIp: createByIp,
-        };
-        allrights.push(givenright);
-      }
-    }
+    allrights = buildRolePermissionEntries(
+      productPermissions,
+      employeeForms,
+      insertEmployeeRole.roleMasterID,
+      createBy,
+      createByIp,
+      true
+    );
     await RolePermission.bulkCreate(allrights, { hooks: false, transaction });
 
-    const salt = await bcrypt.genSalt(10);
-    const mobile_number = await UserMaster.findAll({
-      where: { userNumber: userNumber, status: 1 },
-    });
-    if (mobile_number.length > 0) {
-      await transaction.rollback();
-      return res.status(200).json({
-        status: 401,
-        message: message.usermessage.mobilealreadyexist,
-      });
-    } else {
-      const passwordHash = bcrypt.hashSync(password, salt);
-      let displayName = firstName + middleName ? middleName : '' + lastName;
-      let photo = '';
-      let resetpassword = 0;
-      let maratialStatus = null;
-      let physicalDisability = null;
-      let isonboarding = null;
-      const addUserMaster = await UserMaster.create(
+    if (adminRoleMasterID) {
+      await UserRole.create(
         {
-          firstName,
-          middleName: middleName ? middleName : null,
-          lastName,
-          displayName,
-          userNumber,
-          photo,
-          gender,
-          dob,
-          maratialStatus,
-          physicalDisability,
-          isonboarding,
-          companyMasterId: companyMasterId,
-          password: passwordHash,
-          email: email,
-          admin: 0,
-          resetpassword,
+          userMasterID: userMasterId,
+          roleMasterID: adminRoleMasterID,
           createBy,
           createByIp,
         },
-        { transaction }
+        { hooks: false, transaction }
       );
-      const userMasterId = addUserMaster.userMasterID;
-      if (adminRoleMasterID) {
-        await UserRole.create(
-          {
-            userMasterID: userMasterId,
-            roleMasterID: adminRoleMasterID,
-            createBy,
-            createByIp,
-          },
-          { hooks: false, transaction }
+    }
+
+    await LeadMaster.update(
+      {
+        status: 0,
+        registrationStatus: 'Registered',
+      },
+      {
+        where: {
+          leadMasterID: leadMasterID,
+        },
+        transaction,
+      }
+    );
+    await addBranchData(
+      companyMasterId,
+      companyAddress,
+      cityMasterID,
+      userMasterId,
+      createBy,
+      createByIp,
+      transaction
+    );
+    await addDepartmentData(
+      companyMasterId,
+      userMasterId,
+      createBy,
+      createByIp,
+      transaction
+    );
+    await addDesignationData(
+      companyMasterId,
+      userMasterId,
+      createBy,
+      createByIp,
+      transaction
+    );
+
+    await addEmployeeJoining(userMasterId, createBy, createByIp, transaction);
+
+    await addShift(
+      companyMasterId,
+      userMasterId,
+      createBy,
+      createByIp,
+      transaction
+    );
+
+    await addHRSalaryFields(
+      companyMasterId,
+      createBy,
+      createByIp,
+      transaction
+    );
+    await addHRLeaveTypes(companyMasterId, createBy, createByIp, transaction);
+    await addIncentivetype(
+      companyMasterId,
+      createBy,
+      createByIp,
+      transaction
+    );
+    await addTaskStages(companyMasterId, createBy, createByIp, transaction);
+    await transaction.commit();
+
+    return res.status(200).json({
+      status: 200,
+      message: message.usermessage.completeRegistration,
+    });
+  } catch (err) {
+    if (!transaction.finished) {
+      try {
+        await transaction.rollback();
+      } catch (rollbackErr) {
+        logger.error(
+          `Failed to roll back registration transaction: ${
+            rollbackErr instanceof Error
+              ? rollbackErr.stack
+              : String(rollbackErr)
+          }`
         );
       }
-
-      await LeadMaster.update(
-        {
-          status: 0,
-          registrationStatus: 'Registered',
-        },
-        {
-          where: {
-            leadMasterID: leadMasterID,
-          },
-        },
-        { transaction }
-      );
-      await addBranchData(
-        companyMasterId,
-        companyAddress,
-        cityMasterID,
-        userMasterId,
-        createBy,
-        createByIp,
-        transaction
-      );
-      await addDepartmentData(
-        companyMasterId,
-        userMasterId,
-        createBy,
-        createByIp,
-        transaction
-      );
-      await addDesignationData(
-        companyMasterId,
-        userMasterId,
-        createBy,
-        createByIp,
-        transaction
-      );
-
-      await addEmployeeJoining(userMasterId, createBy, createByIp, transaction);
-
-      await addShift(
-        companyMasterId,
-        userMasterId,
-        createBy,
-        createByIp,
-        transaction
-      );
-
-      await addHRSalaryFields(
-        companyMasterId,
-        createBy,
-        createByIp,
-        transaction
-      );
-      await addHRLeaveTypes(companyMasterId, createBy, createByIp, transaction);
-      await addIncentivetype(
-        companyMasterId,
-        createBy,
-        createByIp,
-        transaction
-      );
-      await addTaskStages(
-        companyMasterId,
-        createBy,
-        createByIp,
-        transaction
-      );
-      await transaction.commit();
-
-      return res.status(200).json({
-        status: 200,
-        message: message.usermessage.completeRegistration,
-      });
     }
-  } catch (err) {
-    await transaction.rollback();
     next(err);
   }
 };

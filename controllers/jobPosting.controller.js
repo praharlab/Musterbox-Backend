@@ -10,6 +10,68 @@ const { generateExcel } = require("../utils/exportData");
 const moment = require("moment");
 const { generateSecretKey } = require("../utils/commonUtilFunctions");
 const JobRoleClassification = require("../models/jobRoleClassification");
+const {
+  getJobCompanyWhere,
+  getJobTenantWhere,
+} = require("../utils/jobTenantScope");
+const { roleType } = require("../utils/dbUtils");
+
+async function validatePostingRelations(data, userDetails, transaction) {
+  const {
+    companyMasterID,
+    branchMasterID,
+    departmentId,
+    designationId,
+    jobRoleClassificationID,
+  } = data;
+  if (
+    userDetails.role &&
+    userDetails.role.roleType === roleType.BRANCH_WISE &&
+    !branchMasterID
+  ) {
+    return false;
+  }
+
+  if (branchMasterID) {
+    const branchWhere = getJobTenantWhere(userDetails, {
+      companyMasterID,
+      branchMasterID,
+    });
+    if (
+      !branchWhere ||
+      !(await BranchMaster.findOne({
+        where: branchWhere,
+        transaction,
+        attributes: ["branchMasterID"],
+      }))
+    ) {
+      return false;
+    }
+  }
+
+  const relatedRecords = [
+    [Department, "departmentId", departmentId],
+    [Designation, "designationId", designationId],
+    [
+      JobRoleClassification,
+      "jobRoleClassificationID",
+      jobRoleClassificationID,
+    ],
+  ];
+  for (const [Model, idField, id] of relatedRecords) {
+    if (id === undefined || id === null || id === "") continue;
+    if (
+      !(await Model.findOne({
+        where: { [idField]: id, companyMasterID },
+        transaction,
+        attributes: [idField],
+      }))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 // add api
 exports.addJobPosting = async (req, res, next) => {
@@ -31,6 +93,43 @@ exports.addJobPosting = async (req, res, next) => {
       designationId,
       jobRoleClassificationID,
     } = await req.body;
+    if (
+      !Number.isInteger(Number(companyMasterID)) ||
+      Number(companyMasterID) < 1
+    ) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: "A valid company is required.",
+      });
+    }
+    const companyWhere = getJobCompanyWhere(req.userDetails, {
+      companyMasterID: Number(companyMasterID),
+    });
+    const company = companyWhere
+      ? await companyMaster.findOne({
+          where: companyWhere,
+          transaction,
+          attributes: ["companyMasterID"],
+        })
+      : null;
+    if (
+      !company ||
+      !(await validatePostingRelations(
+        {
+          companyMasterID: Number(companyMasterID),
+          branchMasterID,
+          departmentId,
+          designationId,
+          jobRoleClassificationID,
+        },
+        req.userDetails,
+        transaction
+      ))
+    ) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
     if (minSalary > maxSalary) {
       await transaction.rollback();
       return res.status(500).json({
@@ -71,15 +170,14 @@ exports.addJobPosting = async (req, res, next) => {
         minSalary,
         maxSalary,
         noOfPosition,
-        companyMasterID,
+        companyMasterID: Number(companyMasterID),
         branchMasterID,
         departmentId,
         designationId,
         secretKey,
         jobRoleClassificationID
       },
-      { user: req.userDetails },
-      { transaction }
+      { user: req.userDetails, transaction }
     );
     await transaction.commit();
     return res.status(200).json({
@@ -149,9 +247,13 @@ exports.listJobPostingData = async (req, res, next) => {
         },
       ];
     }
+    const tenantWhere = getJobTenantWhere(req.userDetails, condition);
+    if (!tenantWhere) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
     const { rows: jobPostingData, count } = await JobPosting.findAndCountAll({
       // raw: true,
-      where: condition,
+      where: tenantWhere,
       ...paginationQuery,
       include: [
         {
@@ -245,27 +347,54 @@ exports.listJobPostingData = async (req, res, next) => {
 exports.getJobPostingByID = async (req, res, next) => {
   try {
     let { jobPostingID } = req.query;
+    if (!jobPostingID) {
+      return res.status(400).json({
+        status: 400,
+        message: "Job posting ID is required.",
+      });
+    }
+    const tenantWhere = getJobTenantWhere(req.userDetails, {
+      jobPostingID,
+      status: 1,
+    });
+    if (!tenantWhere) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    const postingScope = await JobPosting.findOne({
+      where: tenantWhere,
+      attributes: ["jobPostingID", "companyMasterID"],
+    });
+    if (!postingScope || !postingScope.companyMasterID) {
+      return res.status(200).json({ status: 200, data: null });
+    }
+
+    const companyID = postingScope.companyMasterID;
     const jobPostingData = await JobPosting.findOne({
-      where: {
-        jobPostingID,
-        status: 1,
-      },
+      where: tenantWhere,
       include: [
         {
           model: companyMaster,
           attributes: ["companyMasterID", "companyName"],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         {
           model: BranchMaster,
           attributes: ["branchMasterID", "branchName", "branchCode"],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         {
           model: Department,
           attributes: ["departmentId", "departmentName"],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         {
           model: Designation,
           attributes: ["designationId", "designationName"],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         {
           model: JobRoleClassification,
@@ -298,12 +427,44 @@ exports.editJobPosting = async (req, res, next) => {
       minSalary,
       maxSalary,
       noOfPosition,
-      companyMasterID,
-      branchMasterID,
       departmentId,
       designationId,
       jobRoleClassificationID,
     } = await req.body;
+    if (!jobPostingID) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: "Job posting ID is required.",
+      });
+    }
+    const tenantWhere = getJobTenantWhere(req.userDetails, { jobPostingID });
+    if (!tenantWhere) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    const existingPosting = await JobPosting.findOne({
+      where: tenantWhere,
+      transaction,
+      attributes: ["companyMasterID", "branchMasterID"],
+    });
+    if (
+      !existingPosting ||
+      !(await validatePostingRelations(
+        {
+          companyMasterID: existingPosting.companyMasterID,
+          branchMasterID: existingPosting.branchMasterID,
+          departmentId,
+          designationId,
+          jobRoleClassificationID,
+        },
+        req.userDetails,
+        transaction
+      ))
+    ) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
     if (minSalary > maxSalary) {
       await transaction.rollback();
       return res.status(500).json({
@@ -332,9 +493,8 @@ exports.editJobPosting = async (req, res, next) => {
         message: "Maximum Salary Can Not Be Negative",
       });
     }
-    await JobPosting.update(
+    const [updatedCount] = await JobPosting.update(
       {
-        jobPostingID,
         jobTitle,
         employmentType,
         jobDescription,
@@ -344,22 +504,23 @@ exports.editJobPosting = async (req, res, next) => {
         minSalary,
         maxSalary,
         noOfPosition,
-        companyMasterID,
-        branchMasterID,
         departmentId,
         designationId,
         jobRoleClassificationID,
       },
       {
-        where: { jobPostingID: jobPostingID },
-      },
-      {
-        user: req.userDetails,
-      },
-      {
+        where: tenantWhere,
         transaction,
+        user: req.userDetails,
       }
     );
+    if (!updatedCount) {
+      await transaction.rollback();
+      return res.status(404).json({
+        status: 404,
+        message: message.usermessage.notFoundMessage("Job Posting"),
+      });
+    }
     await transaction.commit();
     return res.status(200).json({
       status: 200,
@@ -376,8 +537,23 @@ exports.deleteJobPosting = async (req, res, next) => {
   const transaction = await sequelize.transaction();
   try {
     const { jobPostingID } = req.body;
+    if (!jobPostingID) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: "Job posting ID is required.",
+      });
+    }
 
-    const findData = await JobPosting.findByPk(jobPostingID);
+    const tenantWhere = getJobTenantWhere(req.userDetails, { jobPostingID });
+    if (!tenantWhere) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    const findData = await JobPosting.findOne({
+      where: tenantWhere,
+      transaction,
+    });
 
     if (!findData) {
       await transaction.rollback();
@@ -386,19 +562,14 @@ exports.deleteJobPosting = async (req, res, next) => {
         message: message.usermessage.notFoundMessage("Job Posting"),
       });
     }
-    await findData.destroy(
-      {
-        user: req.userDetails,
-      },
-      { transaction }
-    );
+    await findData.destroy({ user: req.userDetails, transaction });
     await transaction.commit();
     return res.status(200).json({
       status: 200,
       message: message.usermessage.deleteMessage("Job Posting"),
     });
   } catch (err) {
-    await transaction.commit();
+    await transaction.rollback();
     next(err);
   }
 };
@@ -407,39 +578,96 @@ exports.deleteJobPosting = async (req, res, next) => {
 exports.getJobPostingBySecrectKey = async (req, res, next) => {
   try {
     let { secretKey } = req.query;
+    if (
+      typeof secretKey !== "string" ||
+      !secretKey.trim() ||
+      secretKey.length > 255 ||
+      /[\u0000-\u001f\u007f]/.test(secretKey)
+    ) {
+      return res.status(400).json({
+        status: 400,
+        message: "A valid job link is required.",
+      });
+    }
     const jobPostingData = await JobPosting.findOne({
       where: {
         secretKey,
         status: 1,
       },
+      attributes: [
+        "jobPostingID",
+        "jobTitle",
+        "employmentType",
+        "jobDescription",
+        "jobLocation",
+        "requirements",
+        "lastApplicableDate",
+        "minSalary",
+        "maxSalary",
+        "noOfPosition",
+      ],
       include: [
         {
           model: companyMaster,
-          attributes: ["companyMasterID", "companyName", "companyLogo"],
+          attributes: ["companyName", "companyLogo"],
         },
         {
           model: BranchMaster,
-          attributes: ["branchMasterID", "branchName", "branchCode"],
+          attributes: ["branchName"],
         },
         {
           model: Department,
-          attributes: ["departmentId", "departmentName"],
+          attributes: ["departmentName"],
         },
         {
           model: Designation,
-          attributes: ["designationId", "designationName"],
+          attributes: ["designationName"],
         },
         {
           model: JobRoleClassification,
-          attributes: [
-            "jobRoleClassificationID",
-            "jobRoleClassificationName",
-            "jobRoleClassificationDescription",
-          ],
+          attributes: ["jobRoleClassificationName"],
         }
       ],
     });
-    return res.status(200).json({ status: 200, data: jobPostingData });
+    const posting = jobPostingData && jobPostingData.get({ plain: true });
+    return res.status(200).json({
+      status: 200,
+      data: posting
+        ? {
+            jobPostingID: posting.jobPostingID,
+            jobTitle: posting.jobTitle,
+            employmentType: posting.employmentType,
+            jobDescription: posting.jobDescription,
+            jobLocation: posting.jobLocation,
+            requirements: posting.requirements,
+            lastApplicableDate: posting.lastApplicableDate,
+            minSalary: posting.minSalary,
+            maxSalary: posting.maxSalary,
+            noOfPosition: posting.noOfPosition,
+            companyMaster: posting.companyMaster
+              ? {
+                  companyName: posting.companyMaster.companyName,
+                  companyLogo: posting.companyMaster.companyLogo,
+                }
+              : null,
+            branchMaster: posting.branchMaster
+              ? { branchName: posting.branchMaster.branchName }
+              : null,
+            department: posting.department
+              ? { departmentName: posting.department.departmentName }
+              : null,
+            designation: posting.designation
+              ? { designationName: posting.designation.designationName }
+              : null,
+            jobRoleClassification: posting.jobRoleClassification
+              ? {
+                  jobRoleClassificationName:
+                    posting.jobRoleClassification.jobRoleClassificationName,
+                }
+              : null,
+          }
+        : null,
+    });
   } catch (err) {
     next(err);
   }

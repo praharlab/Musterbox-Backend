@@ -86,6 +86,7 @@ exports.login = async (req, res) => {
               const token = {
                 usermasterid: user1.userMasterID,
                 userType: user1.admin,
+                tokenVersion: user1.tokenVersion || 0,
               };
 
               const tokendata = await jwt.sign(
@@ -155,6 +156,7 @@ exports.login = async (req, res) => {
                       const token = {
                         usermasterid: user1.userMasterID,
                         userType: user1.admin,
+                        tokenVersion: user1.tokenVersion || 0,
                       };
 
                       const tokendata = await jwt.sign(
@@ -230,6 +232,7 @@ exports.login = async (req, res) => {
                       const token = {
                         usermasterid: user1.userMasterID,
                         userType: user1.admin,
+                        tokenVersion: user1.tokenVersion || 0,
                       };
 
                       const tokendata = await jwt.sign(
@@ -375,10 +378,11 @@ exports.mobilelogin = async (req, res, next) => {
       if (bcrypt.compareSync(password, user1.password)) {
         const token = {
           usermasterid: user1.userMasterID,
+          tokenVersion: user1.tokenVersion || 0,
         };
 
         const tokendata = await jwt.sign({ token }, process.env.SECRETKEY, {
-          expiresIn: '365d',
+          expiresIn: '1d',
         });
         const data = {
           token: tokendata,
@@ -529,10 +533,11 @@ exports.Facelogin = async (req, res, next) => {
       if (bcrypt.compareSync(password, findUserData.password)) {
         const token = {
           usermasterid: findUserData.userMasterID,
+          tokenVersion: findUserData.tokenVersion || 0,
         };
 
         const tokendata = await jwt.sign({ token }, process.env.SECRETKEY, {
-          expiresIn: '365d',
+          expiresIn: '1d',
         });
         const data = {
           token: tokendata,
@@ -596,7 +601,7 @@ exports.changepassword = async (req, res) => {
   const { body } = req;
   try {
     const profile = await UserMaster.findOne({
-      where: { userMasterID: body.userMasterID },
+      where: { userMasterID: req.userDetails.userMasterId },
     });
     if (!profile) {
       return res.json({
@@ -609,7 +614,8 @@ exports.changepassword = async (req, res) => {
         if (body.password != body.newpassword) {
           const salt = await bcrypt.genSalt(10);
           profile.password = bcrypt.hashSync(req.body.newpassword, salt);
-          profile.save();
+          profile.tokenVersion = Number(profile.tokenVersion || 0) + 1;
+          await profile.save();
           return res.json({
             status: 200,
             message: message.usermessage.passwordchange,
@@ -640,7 +646,7 @@ exports.getprofile = async (req, res, next) => {
     const date = asiaKolkataDateTime(new Date()).slice(0, 10);
     const user_master = await UserMaster.findOne({
       where: {
-        userMasterID: req.params.id,
+        userMasterID: req.params.userMasterID || req.params.id,
         status: [0, 1],
       },
       order: [['userMasterID', 'DESC']],
@@ -786,7 +792,7 @@ exports.getprofileWithCutomizeFields = async (req, res, next) => {
     const date = asiaKolkataDateTime(new Date()).slice(0, 10);
     const user_master = await UserMaster.findOne({
       where: {
-        userMasterID: req.params.id,
+        userMasterID: req.params.userMasterID || req.params.id,
         status: [0, 1],
       },
       order: [['userMasterID', 'DESC']],
@@ -1012,6 +1018,10 @@ exports.getprofileWithCutomizeFields = async (req, res, next) => {
 };
 exports.editprofile = async (req, res) => {
   try {
+    if (+req.body.userMasterID !== +req.userDetails.userMasterId) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
     let photo;
     if (req.file) {
       photo = req.file.filename;
@@ -1021,10 +1031,8 @@ exports.editprofile = async (req, res) => {
     await UserMaster.update(
       {
         photo,
-        // updateBy:req.body.updateBy,
-        // updateByIp:req.body.updateByIp
       },
-      { where: { userMasterID: req.body.userMasterID } }
+      { where: { userMasterID: req.userDetails.userMasterId } }
     );
     res.status(200).json({
       status: 200,
@@ -1870,7 +1878,7 @@ exports.resetpassword = async (req, res) => {
   const { body } = req;
   try {
     const profile = await UserMaster.findOne({
-      where: { userMasterID: body.userMasterID },
+      where: { userMasterID: req.userDetails.userMasterId },
     });
     if (!profile) {
       return res.json({
@@ -1883,13 +1891,14 @@ exports.resetpassword = async (req, res) => {
         if (body.password != body.newpassword) {
           const salt = await bcrypt.genSalt(10);
           profile.password = bcrypt.hashSync(req.body.newpassword, salt);
-          profile.save();
+          profile.tokenVersion = Number(profile.tokenVersion || 0) + 1;
+          await profile.save();
 
           let change_resetStatus = await UserMaster.update(
             {
               resetpassword: 0,
             },
-            { where: { userMasterID: body.userMasterID } }
+            { where: { userMasterID: req.userDetails.userMasterId } }
           );
 
           return res.json({
@@ -2195,17 +2204,15 @@ exports.pageSearch = async (req, res, next) => {
 
 exports.userLogout = async (req, res, next) => {
   try {
-    const { userMasterID } = req.body;
-
-    const firebaseToken = null;
-    if (userMasterID) {
-      await UserMaster.update(
-        {
-          firebaseToken: firebaseToken,
-        },
-        { where: { userMasterID: userMasterID } }
-      );
-    }
+    const userMasterID = req.userDetails.userMasterId;
+    await UserMaster.increment('tokenVersion', {
+      by: 1,
+      where: { userMasterID, status: 1 },
+    });
+    await UserMaster.update(
+      { firebaseToken: null },
+      { where: { userMasterID, status: 1 } }
+    );
 
     return res.status(200).json({
       status: 200,

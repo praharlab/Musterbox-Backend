@@ -71,7 +71,7 @@ const companyMaster = sequelize.define(
     },
     createBy: {
       type: Sequelize.BIGINT,
-      allowNull: false,
+      allowNull: true,
     },
     updateBy: {
       type: Sequelize.BIGINT,

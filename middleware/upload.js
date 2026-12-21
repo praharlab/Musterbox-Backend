@@ -3,37 +3,10 @@ const path = require('path');
 var mkdirp = require('mkdirp');
 const mime = require('mime-types');
 const fs = require('fs');
-
-const Companystore = multer.diskStorage({
-  destination: function (req, file, cb) {
-    upload_path =
-      file.fieldname == 'companyLogo'
-        ? path.join(__dirname, '../uploads/company/logo')
-        : file.fieldname == 'authorizedSignature' ? path.join(__dirname, '../uploads/company/signature') 
-        : path.join(__dirname, '../uploads/company/letterHead');
-
-        if (!fs.existsSync(upload_path)) {
-          fs.mkdirSync(upload_path, { recursive: true });
-        }
-
-    cb(null, upload_path);
-  },
-  filename: (req, file, cb) => {
-    cb(
-      null,
-      file.fieldname + '_' + Date.now() + '.' + mime.extension(file.mimetype)
-    );
-  },
-});
-
-const uploadcompanylogo = multer({
-  storage: Companystore,
-}).fields([
-  { name: 'companyLogo', maxCount: 1 },
-  { name: 'authorizedSignature', maxCount: 1 },
-  { name: 'letterHead', maxCount: 1 },
-  // Add more objects for each unique parameter name
-]);
+const {
+  uploadCompanyMedia: uploadcompanylogo,
+  persistCompanyMedia: persistCompanyUploads,
+} = require('./companyUploads');
 
 const excelFilter = (req, file, cb) => {
   if (
@@ -105,6 +78,33 @@ const uploaduserphoto = multer({
   storage: userPhoto,
   // fileFilter: imageFilter,
 }).single('photo');
+
+const uploadUserPhotoToMemory = multer({
+  storage: multer.memoryStorage(),
+}).single('photo');
+
+async function persistUserPhoto(req, res, next) {
+  if (!req.file) {
+    return next();
+  }
+
+  try {
+    const destination = path.join(__dirname, '../uploads/user/photo');
+    const filename =
+      req.file.fieldname +
+      '_' +
+      Date.now() +
+      '.' +
+      mime.extension(req.file.mimetype);
+    await fs.promises.mkdir(destination, { recursive: true });
+    await fs.promises.writeFile(path.join(destination, filename), req.file.buffer);
+    req.file.filename = filename;
+    req.file.path = path.join(destination, filename);
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+}
 
 const joiningDocumentPhoto = multer.diskStorage({
   destination: function (req, file, cb) {
@@ -587,25 +587,8 @@ const uploadEmployeeRentedResidence = multer({
   },
 }).fields([{ name: 'attachment' }, { name: 'ownerAttachment' }]);
 
-const employeeJoiningRequestPhoto = multer.diskStorage({
-  destination: function (req, file, cb) {
-    if (file.fieldname === 'photo') {
-      upload_path = path.join(__dirname, '../uploads/user/photo');
-    } else {
-      upload_path = path.join(__dirname, '../uploads/user/document');
-    }
-    cb(null, upload_path);
-  },
-  filename: (req, file, cb) => {
-    cb(
-      null,
-      file.fieldname + '_' + Date.now() + '.' + mime.extension(file.mimetype)
-    );
-  },
-});
-
 const uploadEmployeeJoiningRequestPhoto = multer({
-  storage: employeeJoiningRequestPhoto,
+  storage: multer.memoryStorage(),
 }).fields([
   { name: 'photo', maxCount: 1 },
   { name: 'aadharCardPhoto', maxCount: 1 },
@@ -615,13 +598,48 @@ const uploadEmployeeJoiningRequestPhoto = multer({
   { name: 'bankPassbookPhoto', maxCount: 1 },
   // Add more objects for each unique parameter name
 ]);
+
+async function persistEmployeeJoiningRequestPhoto(req, res, next) {
+  try {
+    for (const [fieldName, files] of Object.entries(req.files || {})) {
+      const destination = path.join(
+        __dirname,
+        fieldName === 'photo'
+          ? '../uploads/user/photo'
+          : '../uploads/user/document'
+      );
+      await fs.promises.mkdir(destination, { recursive: true });
+      for (const file of files) {
+        const filename =
+          fieldName +
+          '_' +
+          Date.now() +
+          '.' +
+          mime.extension(file.mimetype);
+        await fs.promises.writeFile(
+          path.join(destination, filename),
+          file.buffer
+        );
+        file.filename = filename;
+        file.path = path.join(destination, filename);
+      }
+    }
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+}
+
 module.exports = {
+  persistCompanyUploads,
   uploadEmployeeRentedResidence,
   uploadAssetMaster,
   uploadcompanylogo,
   uploadcompanyNda,
   uploadfile,
   uploaduserphoto,
+  uploadUserPhotoToMemory,
+  persistUserPhoto,
   uploaduserdocument,
   uploadProductPhoto,
   uploadcompanydocument,
@@ -641,5 +659,6 @@ module.exports = {
   uploaddocfile,
   uploadEmployeeDeclaration,
   uploadEmployeeJoiningRequestPhoto,
+  persistEmployeeJoiningRequestPhoto,
   uploadUserDocument
 };

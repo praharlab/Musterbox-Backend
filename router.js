@@ -1,5 +1,6 @@
 'use strict';
 const API = require('./middleware/apikey');
+const passwordRecoveryUnavailableRoutes = require('./routes/passwordRecoveryUnavailable.router');
 const countryMasterRoutes = require('./routes/countrymaster.router');
 const stateMasterRoutes = require('./routes/statemaster.router');
 const cityMasterRoutes = require('./routes/citymaster.router');
@@ -23,6 +24,7 @@ const companyregisterRoutes = require('./routes/companyregister.router');
 const designationRoutes = require('./routes/designation.router');
 const departmentRoutes = require('./routes/department.router');
 const authRoutes = require('./routes/auth.router');
+const platformBootstrapRoutes = require('./routes/platformBootstrap.router');
 const pfsetupRoutes = require('./routes/pfsetup.router');
 const hrSalaryFieldsRoutes = require('./routes/hrsalaryfields.router');
 const userAddressRoutes = require('./routes/useraddress.router');
@@ -341,18 +343,19 @@ const OfficeExpenseAdvance = require('./routes/officeExpenseAdvance.router');
 const RolePermissionRoutes = require('./routes/rolePermission.router');
 
 module.exports = (app) => {
+  app.use(passwordRecoveryUnavailableRoutes);
   app.use('/test', verifyToken, testRoutes);
   app.use('/countrymaster', countryMasterRoutes);
-  app.use('/masterAdmin', verifyToken, masterAdminRoutes);
+  app.use('/masterAdmin', masterAdminRoutes);
   app.use('/statemaster', stateMasterRoutes);
   app.use('/citymaster', cityMasterRoutes);
   app.use('/professionataxmaster', verifyToken, professionalTaxMasterRoutes);
   app.use('/productmaster', verifyToken, productMasterRoutes);
   app.use('/branchmaster', verifyToken, permissionAccess, branchMasterRoutes);
   app.use('/bankmaster', verifyToken, bankMasterRoutes);
-  app.use('/masterAdmin', verifyToken, masterAdminRoutes);
+  app.use('/masterAdmin', masterAdminRoutes);
   app.use('/companymaster', verifyToken, companyMasterRoutes);
-  app.use('/companytype', verifyToken, CompanyTypeRoutes);
+  app.use('/companytype', CompanyTypeRoutes);
   app.use('/professionaltaxsetup', verifyToken, ProfessionalTaxSetupRoutes);
   app.use('/esicsetup', verifyToken, ESICSetupRoutes);
   app.use('/formmaster', verifyToken, formMasterRoutes);
@@ -458,11 +461,7 @@ module.exports = (app) => {
 
   app.use('/preboarding', preboardingRoutes);
   app.use('/preboardingformcustomize', preboardingformcustomizeRoutes);
-  app.use(
-    '/preboardingformcustomizevalue',
-    verifyToken,
-    preboardingformcustomizevalueRoutes
-  );
+  app.use('/preboardingformcustomizevalue', preboardingformcustomizevalueRoutes);
 
   app.use('/callfollowup', verifyToken, permissionAccess, callfollowupRoutes);
   app.use('/loanmaster', verifyToken, permissionAccess, loanMasterRoutes);
@@ -482,12 +481,7 @@ module.exports = (app) => {
 
   app.use('/toursMaster', verifyToken, permissionAccess, toursMasterRoutes);
   app.use('/appversion', verifyToken, versionRoutes);
-  app.use(
-    '/preboardingrequest',
-    verifyToken,
-    permissionAccess,
-    preboardingRequestRoutes
-  );
+  app.use('/preboardingrequest', preboardingRequestRoutes);
   app.use(
     '/attendanceTransaction',
     verifyToken,
@@ -801,6 +795,7 @@ module.exports = (app) => {
   app.use('/leadMaster', LeadMasterRoutes);
   app.use('/biometricDataTransfer', BiometricDataTransfer);
   app.use('/registration', RegistrationRoutes);
+  app.use('/platform-bootstrap', platformBootstrapRoutes);
   app.use(
     '/attendanceCorrectionRequest',
     verifyToken,
@@ -861,7 +856,7 @@ module.exports = (app) => {
     verifyToken,
     personalInformationFormRoutes
   );
-  app.use('/jobRoleClassification', verifyToken, JobRoleClassificationRoutes);
+  app.use('/jobRoleClassification', JobRoleClassificationRoutes);
   app.use('/district', verifyToken, DistrictRoutes);
 
   app.use('/employeeSkillCategory', verifyToken, employeeSkillCategoryRoutes);

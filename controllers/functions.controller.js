@@ -1,5 +1,6 @@
-const { usermessage } = require('../response_message/message');
-const { executeQuery } = require('./common.controller');
+const sequelize = require('../config/database');
+const { CustomError } = require('../utils/customError');
+const { statusCodes } = require('../utils/commonVars');
 const functions = [
   {
     title: 'getCompanyCount',
@@ -1709,43 +1710,198 @@ AS $BODY$
   },
 ];
 
-let createMethod = (name) => {
-  // return async function (req, res, next) {
-  //     let result = await executeQuery("SELECT * from " + name + "(4,28000);")
-  //     res.status(200).json({ status: 200, message: "SELECT * from " + name + "(4,28000);", data: result });
-  // }
-
-  return async function (req, res, next) {
-    let { parameters } = req.body;
-    let query = 'SELECT * FROM ' + name + '(';
-    if (parameters) {
-      for (var i = 0; i < parameters.length; i++)
-        query = query + parameters[i] + ',';
-      query = query.substring(0, query.length - 1);
-      console.log(query);
-    }
-    query = query + ');';
-    let result = await executeQuery(query);
-    res.status(200).json({ status: 200, message: query, data: result });
-  };
+const signaturesByTitle = {
+  getCompanyCount: [[]],
+  getSalaryStructure: [
+    ['integer', 'integer', 'integer', 'integer'],
+    ['integer', 'integer', 'integer'],
+  ],
+  salaryFieldChildList: [['integer', 'integer']],
+  gradeList: [['integer', 'double precision']],
+  GetSalaryMaster: [['integer']],
+  GetLeaveTypes: [['integer']],
+  GetLeavesName: [['integer']],
+  Leavenameauth: [['integer']],
+  GetFinYears: [[]],
+  getHrLeaveMonthlyTrans: [
+    ['integer', 'integer', 'integer'],
+    ['integer', 'integer'],
+  ],
+  GetLeavesAttnSum: [['date', 'date', 'bigint', 'bigint']],
+  GethrSalaryMasters: [['integer', 'integer']],
+  funmintohrs: [['integer']],
+  ShiftTimeMinCalc: [['integer', 'character varying']],
+  GetAttendanceCalc: [['integer', 'date', 'date']],
+  AddLeaveBalanceCompanyWise: [['integer']],
+  PresendAttSumUserwise: [['integer', 'date', 'date', 'numeric']],
+  FullDayHalfDayCalculation: [
+    ['integer', 'character varying', 'numeric'],
+  ],
+  GetDayWise_attendancecalc: [['integer', 'date', 'date']],
+  UserLeaveClosingBalance: [['integer', 'integer']],
 };
 
-for (var f of functions) {
-  //   console.log('getting f', f);
-  exports[f.title] = createMethod(f.name);
+function invalidParameters() {
+  return new CustomError(
+    'Invalid parameters for function endpoint',
+    statusCodes.BAD_REQUEST
+  );
+}
+
+function normalizeParameter(value, type) {
+  if (value === null) {
+    return null;
+  }
+
+  if (type === 'integer') {
+    if (
+      (typeof value !== 'number' && typeof value !== 'string') ||
+      (typeof value === 'string' && !/^-?\d+$/.test(value))
+    ) {
+      throw invalidParameters();
+    }
+
+    const number = Number(value);
+    if (
+      !Number.isInteger(number) ||
+      number < -2147483648 ||
+      number > 2147483647
+    ) {
+      throw invalidParameters();
+    }
+    return number;
+  }
+
+  if (type === 'bigint') {
+    if (
+      (typeof value !== 'number' && typeof value !== 'string') ||
+      (typeof value === 'number' && !Number.isSafeInteger(value)) ||
+      (typeof value === 'string' && !/^-?\d+$/.test(value))
+    ) {
+      throw invalidParameters();
+    }
+
+    let integer;
+    try {
+      integer = BigInt(value);
+    } catch (_error) {
+      throw invalidParameters();
+    }
+    if (
+      integer < -9223372036854775808n ||
+      integer > 9223372036854775807n
+    ) {
+      throw invalidParameters();
+    }
+    return integer.toString();
+  }
+
+  if (type === 'double precision') {
+    if (
+      (typeof value !== 'number' && typeof value !== 'string') ||
+      (typeof value === 'string' &&
+        !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value))
+    ) {
+      throw invalidParameters();
+    }
+    const number = Number(value);
+    if (!Number.isFinite(number)) {
+      throw invalidParameters();
+    }
+    return number;
+  }
+
+  if (type === 'numeric') {
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        throw invalidParameters();
+      }
+      return value;
+    }
+    if (
+      typeof value !== 'string' ||
+      !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value)
+    ) {
+      throw invalidParameters();
+    }
+    return value;
+  }
+
+  if (type === 'date') {
+    if (
+      typeof value !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(
+        value
+      )
+    ) {
+      throw invalidParameters();
+    }
+
+    const datePart = value.slice(0, 10);
+    const [year, month, day] = datePart.split('-').map(Number);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (
+      date.getUTCFullYear() !== year ||
+      date.getUTCMonth() !== month - 1 ||
+      date.getUTCDate() !== day ||
+      Number.isNaN(Date.parse(value))
+    ) {
+      throw invalidParameters();
+    }
+    return value;
+  }
+
+  if (type === 'character varying' && typeof value === 'string') {
+    return value;
+  }
+
+  throw invalidParameters();
+}
+
+function createMethod(name, title) {
+  return async function (req, res, next) {
+    try {
+      const requestBody = req.body || {};
+      const parameters =
+        requestBody.parameters == null ? [] : requestBody.parameters;
+      if (!Array.isArray(parameters)) {
+        throw invalidParameters();
+      }
+
+      const signatures = signaturesByTitle[title];
+      const signature = signatures.find(
+        (candidate) => candidate.length === parameters.length
+      );
+      if (!signature) {
+        throw invalidParameters();
+      }
+
+      const boundParameters = parameters.map((value, index) =>
+        normalizeParameter(value, signature[index])
+      );
+      const placeholders = signature
+        .map((type, index) => `$${index + 1}::${type}`)
+        .join(', ');
+      const query = `SELECT * FROM public.${name}(${placeholders});`;
+      const options = { nest: true };
+      if (boundParameters.length > 0) {
+        options.bind = boundParameters;
+      }
+
+      const result = await sequelize.query(query, options);
+      return res.status(statusCodes.OK).json({
+        status: statusCodes.OK,
+        message: query,
+        data: result,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  };
+}
+
+for (const f of functions) {
+  exports[f.title] = createMethod(f.name, f.title);
 }
 
 exports.functions = functions;
-
-exports.createFunctions = async (req, res, next) => {
-  try {
-    let result;
-    for (const f of functions) {
-      result = await executeQuery(f.definition);
-      console.log(result);
-    }
-    res.status(200).json({ status: 200, message: usermessage.functioncreated });
-  } catch (err) {
-    next(err);
-  }
-};

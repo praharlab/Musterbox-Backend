@@ -33,6 +33,45 @@ const fs = require('fs');
 const { generatePDFWithImage } = require('../utils/pdfGenerate');
 const { accessibleUsers } = require('../utils/commonUtilFunctions');
 const CompanySubscriptionMaster = require('../models/subscriptionPlan');
+const { isLimitExceeded } = require('../utils/subscriptionLimits');
+
+function getAccessibleCompanyIDs(req) {
+  const accessibleCompanies = req.userDetails.accessibleCompanies;
+  const companyIDs = Array.isArray(accessibleCompanies)
+    ? accessibleCompanies.map(Number)
+    : [Number(req.userDetails.companyMasterId)];
+  return companyIDs.filter(
+    (companyMasterID) =>
+      Number.isSafeInteger(companyMasterID) && companyMasterID > 0
+  );
+}
+
+function isAccessibleCompany(req, companyMasterID) {
+  const companyID = Number(companyMasterID);
+  return (
+    Number.isSafeInteger(companyID) &&
+    getAccessibleCompanyIDs(req).includes(companyID)
+  );
+}
+
+function getAccessibleBranchIDs(req) {
+  if (
+    !req.userDetails.role ||
+    req.userDetails.role.roleType !== roleType.BRANCH_WISE
+  ) {
+    return null;
+  }
+  return Array.isArray(req.userDetails.accessibleBranches)
+    ? req.userDetails.accessibleBranches.map(Number)
+    : [];
+}
+
+function getBranchScope(req) {
+  const accessibleBranches = getAccessibleBranchIDs(req);
+  return accessibleBranches
+    ? { [Sequelize.Op.in]: accessibleBranches }
+    : null;
+}
 
 exports.addemployeeJoiningRequest = async (req, res, next) => {
   const transaction = await sequelize.transaction();
@@ -79,6 +118,16 @@ exports.addemployeeJoiningRequest = async (req, res, next) => {
       remarks,
       middleName,
     } = req.body;
+    const accessibleBranches = getAccessibleBranchIDs(req);
+    if (
+      !isAccessibleCompany(req, companyMasterID) ||
+      (accessibleBranches &&
+        !accessibleBranches.includes(Number(branchMasterID)))
+    ) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
     if (mobileNumber) {
       const mobile_number = await UserMaster.findOne({
         where: {
@@ -122,27 +171,28 @@ exports.addemployeeJoiningRequest = async (req, res, next) => {
         });
       }
     }
-    if (req.files.photo && req.files.photo[0]) {
-      photo = req.files.photo[0].filename;
+    const files = req.files || {};
+    if (files.photo && files.photo[0]) {
+      photo = files.photo[0].filename;
     }
-    if (req.files.aadharCardPhoto && req.files.aadharCardPhoto[0]) {
-      aadharCardPhoto = req.files.aadharCardPhoto[0].filename;
-    }
-
-    if (req.files.panCardPhoto && req.files.panCardPhoto[0]) {
-      panCardPhoto = req.files.panCardPhoto[0].filename;
+    if (files.aadharCardPhoto && files.aadharCardPhoto[0]) {
+      aadharCardPhoto = files.aadharCardPhoto[0].filename;
     }
 
-    if (req.files.drivingLicensePhoto && req.files.drivingLicensePhoto[0]) {
-      drivingLicensePhoto = req.files.drivingLicensePhoto[0].filename;
+    if (files.panCardPhoto && files.panCardPhoto[0]) {
+      panCardPhoto = files.panCardPhoto[0].filename;
     }
 
-    if (req.files.declarationFormPhoto && req.files.declarationFormPhoto[0]) {
-      declarationFormPhoto = req.files.declarationFormPhoto[0].filename;
+    if (files.drivingLicensePhoto && files.drivingLicensePhoto[0]) {
+      drivingLicensePhoto = files.drivingLicensePhoto[0].filename;
     }
 
-    if (req.files.bankPassbookPhoto && req.files.bankPassbookPhoto[0]) {
-      bankPassbookPhoto = req.files.bankPassbookPhoto[0].filename;
+    if (files.declarationFormPhoto && files.declarationFormPhoto[0]) {
+      declarationFormPhoto = files.declarationFormPhoto[0].filename;
+    }
+
+    if (files.bankPassbookPhoto && files.bankPassbookPhoto[0]) {
+      bankPassbookPhoto = files.bankPassbookPhoto[0].filename;
     }
 
     if (candidateSignature) {
@@ -250,19 +300,37 @@ exports.getallEmployeeJoiningRequest = async (req, res, next) => {
       exportData,
     } = await req.query;
     const condition = {};
-    condition.companyMasterID = companyMasterID;
+    const accessibleCompanyIDs = getAccessibleCompanyIDs(req);
+    if (!accessibleCompanyIDs.length) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    if (companyMasterID) {
+      const requestedCompanyID = Number(companyMasterID);
+      if (!accessibleCompanyIDs.includes(requestedCompanyID)) {
+        return res.status(403).json({ msg: 'Authorization Denied!' });
+      }
+      condition.companyMasterID = requestedCompanyID;
+    } else {
+      condition.companyMasterID = accessibleCompanyIDs;
+    }
     if (JoiningRequestStatus) {
       condition.JoiningRequestStatus = JoiningRequestStatus;
     }
+    const accessibleBranchIDs = getAccessibleBranchIDs(req);
     if (branchMasterID) {
-      condition.branchMasterID = branchMasterID;
+      const requestedBranchID = Number(branchMasterID);
+      if (
+        accessibleBranchIDs &&
+        !accessibleBranchIDs.includes(requestedBranchID)
+      ) {
+        return res.status(403).json({ msg: 'Authorization Denied!' });
+      }
+      condition.branchMasterID = requestedBranchID;
     } else {
-      if (req.userDetails && req.userDetails.role) {
-        if (req.userDetails.role.roleType == roleType.BRANCH_WISE) {
-          condition.branchMasterID = {
-            [Sequelize.Op.in]: req.userDetails.accessibleBranches || [],
-          };
-        }
+      if (accessibleBranchIDs) {
+        condition.branchMasterID = {
+          [Sequelize.Op.in]: accessibleBranchIDs,
+        };
       }
     }
 
@@ -450,10 +518,16 @@ exports.getallEmployeeJoiningRequest = async (req, res, next) => {
 
 exports.getEmployeeJoiningRequestById = async (req, res, next) => {
   try {
+    const where = {
+      employeeJoiningRequestID: req.params.id,
+      companyMasterID: getAccessibleCompanyIDs(req),
+    };
+    const branchScope = getBranchScope(req);
+    if (branchScope) {
+      where.branchMasterID = branchScope;
+    }
     const getEmployeeJoiningRequestById = await EmployeeJoiningRequest.findOne({
-      where: {
-        employeeJoiningRequestID: req.params.id,
-      },
+      where,
       include: [
         {
           model: companyMaster,
@@ -589,6 +663,38 @@ exports.editAllEmployeeJoiningRequest = async (req, res, next) => {
       remarks,
       middleName,
     } = await req.body;
+
+    const requestID = Number(employeeJoiningRequestID);
+    const requestedCompanyID = Number(companyMasterID);
+    const requestScope = {
+      employeeJoiningRequestID: requestID,
+      companyMasterID: getAccessibleCompanyIDs(req),
+    };
+    const branchScope = getBranchScope(req);
+    const accessibleBranchIDs = getAccessibleBranchIDs(req);
+    if (branchScope) {
+      requestScope.branchMasterID = branchScope;
+    }
+    if (
+      !Number.isSafeInteger(requestID) ||
+      requestID <= 0 ||
+      !isAccessibleCompany(req, requestedCompanyID) ||
+      (accessibleBranchIDs &&
+        !accessibleBranchIDs.includes(Number(branchMasterID)))
+    ) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const existingRequest = await EmployeeJoiningRequest.findOne({
+      where: requestScope,
+      attributes: ['companyMasterID', 'branchMasterID'],
+    });
+    if (
+      !existingRequest ||
+      Number(existingRequest.companyMasterID) !== requestedCompanyID
+    ) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
     if (mobileNumber) {
       const mobile_number = await UserMaster.findOne({
         where: {
@@ -743,7 +849,13 @@ exports.editAllEmployeeJoiningRequest = async (req, res, next) => {
         middleName,
       },
       {
-        where: { employeeJoiningRequestID },
+        where: {
+          employeeJoiningRequestID: requestID,
+          companyMasterID: existingRequest.companyMasterID,
+          ...(branchScope
+            ? { branchMasterID: existingRequest.branchMasterID }
+            : {}),
+        },
       }
     );
 
@@ -762,12 +874,15 @@ exports.editAllEmployeeJoiningRequest = async (req, res, next) => {
             updateByIp,
           },
           {
-            where: condition,
+            where: {
+              ...condition,
+              employeeJoiningRequestID: requestID,
+            },
           }
         );
       } else if (!nestedbody[i].esicFamilyDetailsID) {
         await ESICFamilyDetails.create({
-          employeeJoiningRequestID: employeeJoiningRequestID,
+          employeeJoiningRequestID: requestID,
           familyMemberName: nestedbody[i].familyMemberName,
           dob: nestedbody[i].dob,
           relation: nestedbody[i].relation,
@@ -785,7 +900,10 @@ exports.editAllEmployeeJoiningRequest = async (req, res, next) => {
             status: 2,
           },
           {
-            where: condition,
+            where: {
+              ...condition,
+              employeeJoiningRequestID: requestID,
+            },
           }
         );
       }
@@ -807,20 +925,36 @@ exports.editStatusEmployeeJoiningRequest = async (req, res, next) => {
       employeeJoiningRequestID,
       JoiningRequestStatus,
       rejectionRemarks,
-      updateBy,
-      updateByIp,
     } = req.body;
+    const isBranchScoped =
+      req.userDetails.role.roleType == roleType.BRANCH_WISE;
+    const requestScope = {
+      employeeJoiningRequestID,
+      companyMasterID: req.userDetails.accessibleCompanies || [
+        req.userDetails.companyMasterId,
+      ],
+    };
+    const EmployeeJoiningRequestData = await EmployeeJoiningRequest.findOne({
+      where: requestScope,
+      transaction,
+    });
+
+    if (
+      !EmployeeJoiningRequestData ||
+      (isBranchScoped &&
+        !(Array.isArray(req.userDetails.accessibleBranches)
+          ? req.userDetails.accessibleBranches
+          : [])
+          .map(Number)
+          .includes(Number(EmployeeJoiningRequestData.branchMasterID)))
+    ) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
+    const updateBy = req.userDetails.userMasterId;
+    const updateByIp = req.userDetails.userIpAddress;
     if (JoiningRequestStatus == 'Approved') {
-      const EmployeeJoiningRequestData = await EmployeeJoiningRequest.findOne(
-        {
-          where: {
-            employeeJoiningRequestID,
-          },
-        },
-        {
-          transaction,
-        }
-      );
       const companyMasterID = EmployeeJoiningRequestData.companyMasterID;
       const existCompanyData = await companyMaster.findOne({
         where: {
@@ -828,6 +962,7 @@ exports.editStatusEmployeeJoiningRequest = async (req, res, next) => {
         },
       });
       if (!existCompanyData) {
+        await transaction.rollback();
         return res.status(200).json({
           status: 404,
           message: message.usermessage.notFoundMessage('Company'),
@@ -886,7 +1021,8 @@ exports.editStatusEmployeeJoiningRequest = async (req, res, next) => {
           },
         });
 
-        if (totalCompanyUser >= companySubscription.totalUser) {
+        if (isLimitExceeded(totalCompanyUser, companySubscription.totalUser)) {
+          await transaction.rollback();
           return res.json({
             status: 401,
             message:
@@ -894,6 +1030,7 @@ exports.editStatusEmployeeJoiningRequest = async (req, res, next) => {
           });
         }
       } else {
+        await transaction.rollback();
         return res.json({
           status: 401,
           message: message.usermessage.usersubscribeplan,
@@ -922,9 +1059,8 @@ exports.editStatusEmployeeJoiningRequest = async (req, res, next) => {
           {
             where: {
               employeeJoiningRequestID,
+              companyMasterID: EmployeeJoiningRequestData.companyMasterID,
             },
-          },
-          {
             transaction,
           }
         );
@@ -935,8 +1071,6 @@ exports.editStatusEmployeeJoiningRequest = async (req, res, next) => {
               employeeJoiningRequestID,
               status: 1,
             },
-          },
-          {
             transaction,
           }
         );
@@ -1203,9 +1337,8 @@ exports.editStatusEmployeeJoiningRequest = async (req, res, next) => {
         {
           where: {
             employeeJoiningRequestID,
+            companyMasterID: EmployeeJoiningRequestData.companyMasterID,
           },
-        },
-        {
           transaction,
         }
       );
@@ -1225,9 +1358,17 @@ exports.editStatusEmployeeJoiningRequest = async (req, res, next) => {
 exports.removeImages = async (req, res, next) => {
   try {
     const { employeeJoiningRequestID, imageType } = await req.body;
+    const requestWhere = {
+      employeeJoiningRequestID,
+      companyMasterID: getAccessibleCompanyIDs(req),
+    };
+    const branchScope = getBranchScope(req);
+    if (branchScope) {
+      requestWhere.branchMasterID = branchScope;
+    }
 
     const employeeJoiningRequest = await EmployeeJoiningRequest.findOne({
-      where: { employeeJoiningRequestID },
+      where: requestWhere,
       attributes: [
         'photo',
         'aadharCardPhoto',
@@ -1238,6 +1379,13 @@ exports.removeImages = async (req, res, next) => {
         'candidateSignature',
       ],
     });
+    if (!employeeJoiningRequest) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const updateWhere = {
+      employeeJoiningRequestID,
+      companyMasterID: employeeJoiningRequest.companyMasterID,
+    };
 
     if (
       imageType === 'aadharCardPhoto' &&
@@ -1256,7 +1404,7 @@ exports.removeImages = async (req, res, next) => {
           aadharCardPhoto: '',
         },
         {
-          where: { employeeJoiningRequestID: employeeJoiningRequestID },
+          where: updateWhere,
         }
       );
 
@@ -1281,7 +1429,7 @@ exports.removeImages = async (req, res, next) => {
           panCardPhoto: '',
         },
         {
-          where: { employeeJoiningRequestID: employeeJoiningRequestID },
+          where: updateWhere,
         }
       );
 
@@ -1306,7 +1454,7 @@ exports.removeImages = async (req, res, next) => {
           drivingLicensePhoto: '',
         },
         {
-          where: { employeeJoiningRequestID: employeeJoiningRequestID },
+          where: updateWhere,
         }
       );
 
@@ -1331,7 +1479,7 @@ exports.removeImages = async (req, res, next) => {
           bankPassbookPhoto: '',
         },
         {
-          where: { employeeJoiningRequestID: employeeJoiningRequestID },
+          where: updateWhere,
         }
       );
 
@@ -1356,7 +1504,7 @@ exports.removeImages = async (req, res, next) => {
           declarationFormPhoto: '',
         },
         {
-          where: { employeeJoiningRequestID: employeeJoiningRequestID },
+          where: updateWhere,
         }
       );
 
@@ -1381,7 +1529,7 @@ exports.removeImages = async (req, res, next) => {
           candidateSignature: '',
         },
         {
-          where: { employeeJoiningRequestID: employeeJoiningRequestID },
+          where: updateWhere,
         }
       );
 
@@ -1403,7 +1551,7 @@ exports.removeImages = async (req, res, next) => {
           photo: '',
         },
         {
-          where: { employeeJoiningRequestID: employeeJoiningRequestID },
+          where: updateWhere,
         }
       );
 
@@ -1420,11 +1568,17 @@ exports.removeImages = async (req, res, next) => {
 exports.employeejoiningRequestFormDownload = async (req, res, next) => {
   try {
     let { employeeJoiningRequestID } = await req.query;
+    const where = {
+      employeeJoiningRequestID,
+      companyMasterID: getAccessibleCompanyIDs(req),
+    };
+    const branchScope = getBranchScope(req);
+    if (branchScope) {
+      where.branchMasterID = branchScope;
+    }
     const getEmployeeJoiningRequestById = await EmployeeJoiningRequest.findOne({
       // raw: true,
-      where: {
-        employeeJoiningRequestID: employeeJoiningRequestID,
-      },
+      where,
       include: [
         {
           model: companyMaster,

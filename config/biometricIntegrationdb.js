@@ -1,14 +1,16 @@
 const path = require('path');
-const dotenv = require('dotenv').config({
+require('dotenv').config({
   path: path.resolve(__dirname, '../.env'),
 });
 
 const getbioMetricsConfig = (isThirdParty, database) => {
   const config = {
-    server: dotenv.parsed.BIOMETRICS_SERVER,
-    port: +dotenv.parsed.BIOMETRICS_PORT,
-    user: dotenv.parsed.BIOMETRICS_USER,
-    password: dotenv.parsed.BIOMETRICS_PASSWORD,
+    server: process.env.BIOMETRICS_SERVER,
+    port: process.env.BIOMETRICS_PORT
+      ? Number(process.env.BIOMETRICS_PORT)
+      : undefined,
+    user: process.env.BIOMETRICS_USER,
+    password: process.env.BIOMETRICS_PASSWORD,
     pool: {
       max: 10,
       min: 0,
@@ -19,11 +21,11 @@ const getbioMetricsConfig = (isThirdParty, database) => {
       requestTimeout: 120000,
     },
   };
-  if (database) config['database'] = database;
+  if (database) config.database = database;
   else
-    config['database'] = isThirdParty
-      ? dotenv.parsed.BIOMETRICS_DATABASE_THIRD_PARTY
-      : dotenv.parsed.BIOMETRICS_DATABASE_SELF;
+    config.database = isThirdParty
+      ? process.env.BIOMETRICS_DATABASE_THIRD_PARTY
+      : process.env.BIOMETRICS_DATABASE_SELF;
   return config;
 };
 

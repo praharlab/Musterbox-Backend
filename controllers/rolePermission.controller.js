@@ -3,11 +3,13 @@ const sequelize = require('../config/database');
 const { statusCodes } = require('../utils/commonVars');
 const message = require('../response_message/message');
 const RolePermission = require('../models/rolePermission');
+const RoleMaster = require('../models/roleMaster');
 const _ = require('lodash');
 
 exports.changePermissionData = async (req, res, next) => {
   try {
     const { formMasterID, operationID, wantToAdd_FormMasterID } = req.body;
+    const companyMasterID = Number(req.userDetails.companyMasterId);
     const condition = {
       formMasterID,
     };
@@ -15,6 +17,13 @@ exports.changePermissionData = async (req, res, next) => {
     const findAllRolePermissionFormAndOperationWise =
       await RolePermission.findAll({
         where: condition,
+        include: [
+          {
+            model: RoleMaster,
+            attributes: [],
+            where: { companyMasterID },
+          },
+        ],
       });
     const createData = [];
 

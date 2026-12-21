@@ -3,15 +3,25 @@ const Designation = require('../models/designation');
 const companyMaster = require('../models/companyMaster');
 const PreboardingMaster = require('../models/preboardingMaster');
 const BranchMaster = require('../models/branchMaster');
+const {
+  isValidPublicPreboardingRequest,
+  resolvePublicPreboardingApplication,
+} = require('../utils/publicPreboardingApplication');
+const { getPreboardingCompanyScope } = require('../utils/preboardingAccess');
 
 exports.getPreboardingFormCustomizeByCompanyId = async (req, res, next) => {
   try {
     const { page, limit, preboardingMasterID } = req.body;
+    const companyScope = getPreboardingCompanyScope(req.userDetails);
+    if (!companyScope) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
 
     const companyID = await PreboardingMaster.findOne({
       where: {
         preboardingMasterID: preboardingMasterID,
         status: 1,
+        ...companyScope,
       },
       attributes: ['companyMasterID'],
     });
@@ -81,19 +91,23 @@ exports.getPreboardingFormCustomizeByCompanyBySecretKey = async (
   next
 ) => {
   try {
-    const { page, limit, secretKey } = req.body;
-
-    const companyID = await PreboardingMaster.findOne({
-      where: {
-        secretKey,
-        status: 1,
-      },
-    });
-
-    if (!companyID)
+    const { page, limit, secretKey, jobApplicationID } = req.body || {};
+    if (!isValidPublicPreboardingRequest(secretKey, jobApplicationID)) {
       return res
-        .status(200)
-        .json({ status: 401, message: 'Preboarding Form not found!' });
+        .status(400)
+        .json({ status: 400, message: 'Invalid preboarding link.' });
+    }
+
+    const publicApplication = await resolvePublicPreboardingApplication({
+      secretKey,
+      jobApplicationID,
+    });
+    if (!publicApplication) {
+      return res.status(200).json({
+        status: 401,
+        message: 'Preboarding Form not found or invalid.',
+      });
+    }
 
     const paginationQuery = {};
     if (page && limit) {
@@ -104,45 +118,65 @@ exports.getPreboardingFormCustomizeByCompanyBySecretKey = async (
     const preboardingMaster =
       await PreboardingFormCustomize.findAndCountAll({
         raw: true,
+        attributes: [
+          'preboardingFormCustomizeID',
+          'fieldLabel',
+          'inputType',
+          'value',
+          'mousehovermessage',
+          'isRequired',
+        ],
         where: {
-          preboardingMasterID: companyID.preboardingMasterID,
+          preboardingMasterID:
+            publicApplication.preboardingMaster.preboardingMasterID,
           status: 1,
         },
         ...paginationQuery,
         order: [['sortingindex', 'ASC']],
       });
 
-    const designation = await Designation.findAll({
-      where: {
-        companyMasterID: companyID.companyMasterID,
-        status: 1,
-      },
-      order: [['designationName', 'ASC']],
-    });
-
-    const branch = await BranchMaster.findAll({
-      where: {
-        companyMasterID: companyID.companyMasterID,
-        status: 1,
-      },
-      order: [['branchName', 'ASC']],
-    });
-
     const companyData = await companyMaster.findOne({
       where: {
-        companyMasterID: companyID.companyMasterID,
+        companyMasterID: publicApplication.jobPosting.companyMasterID,
         status: [0, 1],
       },
       attributes: ['companyLogo', 'companyName', 'companyMasterID'],
     });
+    if (!companyData) {
+      return res.status(200).json({
+        status: 401,
+        message: 'Preboarding Form not found or invalid.',
+      });
+    }
 
     return res.status(200).json({
       status: 200,
-      data: preboardingMaster.rows,
+      data: preboardingMaster.rows.map((field) => ({
+        preboardingFormCustomizeID: field.preboardingFormCustomizeID,
+        fieldLabel: field.fieldLabel,
+        inputType: field.inputType,
+        value: field.value,
+        mousehovermessage: field.mousehovermessage,
+        isRequired: field.isRequired,
+      })),
       totalcount: preboardingMaster.count,
-      designation: designation,
-      companyData: companyData,
-      branch: branch,
+      designation: [
+        {
+          designationId: publicApplication.designation.designationId,
+          designationName: publicApplication.designation.designationName,
+        },
+      ],
+      companyData: {
+        companyLogo: companyData.companyLogo,
+        companyName: companyData.companyName,
+        companyMasterID: companyData.companyMasterID,
+      },
+      branch: [
+        {
+          branchMasterID: publicApplication.branch.branchMasterID,
+          branchName: publicApplication.branch.branchName,
+        },
+      ],
     });
   } catch (err) {
     next(err);

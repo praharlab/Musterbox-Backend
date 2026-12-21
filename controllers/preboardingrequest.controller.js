@@ -23,6 +23,10 @@ const {
   mailTemplateTypes,
   preboardingStatusTypes,
 } = require("../utils/dbUtils");
+const {
+  getPreboardingTenantScope,
+  getPreboardingTenantWhere,
+} = require("../utils/preboardingAccess");
 /**
  * save preboarding request data.
  *
@@ -149,6 +153,32 @@ exports.postAddPreboardingRequest = async (req, res, next) => {
     const { userMasterID, preboardingID, remarks, requeststatus } =
       await req.body;
     const createBy = req.userDetails.userMasterId;
+    const preboardingWhere = getPreboardingTenantWhere(
+      req.userDetails,
+      preboardingID
+    );
+    const preboarding = preboardingWhere
+      ? await Preboarding.findOne({
+          where: preboardingWhere,
+          attributes: ["preboardingID", "companyMasterID"],
+        })
+      : null;
+    if (!preboarding) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    if (userMasterID) {
+      const assignedUser = await UserMaster.findOne({
+        where: {
+          userMasterID,
+          companyMasterId: preboarding.companyMasterID,
+          status: 1,
+        },
+        attributes: ["userMasterID"],
+      });
+      if (!assignedUser) {
+        return res.status(403).json({ msg: "Authorization Denied!" });
+      }
+    }
     const insertPreboardingRequest = await PreboardingRequest.create(
       {
         userMasterID,
@@ -200,6 +230,11 @@ exports.postAddPreboardingRequest = async (req, res, next) => {
 exports.getAllPreboardingRequestData = async (req, res, next) => {
   try {
     let { limit, page, userMasterID, searchQuery } = await req.body;
+    const preboardingScope = getPreboardingTenantScope(req.userDetails);
+    if (!preboardingScope) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    userMasterID = userMasterID || req.userDetails.userMasterId;
     const paginationQuery = {};
     if (page && limit) {
       paginationQuery.offset = (page - 1) * limit;
@@ -236,6 +271,8 @@ exports.getAllPreboardingRequestData = async (req, res, next) => {
         include: [
           {
             model: Preboarding,
+            where: preboardingScope,
+            required: true,
             include: [
               {
                 model: companyMaster,
@@ -288,6 +325,75 @@ exports.postUpdatePreboardingRequest = async (req, res, next) => {
       requeststatus,
     } = await req.body;
 
+    const existingRequest = await PreboardingRequest.findOne({
+      where: { preboardingRequestID },
+      attributes: ["preboardingRequestID", "preboardingID"],
+    });
+    const preboardingWhere = existingRequest
+      ? getPreboardingTenantWhere(
+          req.userDetails,
+          existingRequest.preboardingID
+        )
+      : null;
+    const existingPreboarding = preboardingWhere
+      ? await Preboarding.findOne({
+          where: preboardingWhere,
+          attributes: ["preboardingID", "companyMasterID"],
+        })
+      : null;
+    if (!existingRequest || !existingPreboarding) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    if (
+      preboardingID !== undefined &&
+      Number(preboardingID) !== Number(existingRequest.preboardingID)
+    ) {
+      const nextPreboardingWhere = getPreboardingTenantWhere(
+        req.userDetails,
+        preboardingID
+      );
+      const nextPreboarding = nextPreboardingWhere
+        ? await Preboarding.findOne({
+            where: nextPreboardingWhere,
+            attributes: ["preboardingID", "companyMasterID"],
+          })
+        : null;
+      if (
+        !nextPreboarding ||
+        Number(nextPreboarding.companyMasterID) !==
+          Number(existingPreboarding.companyMasterID)
+      ) {
+        return res.status(403).json({ msg: "Authorization Denied!" });
+      }
+    }
+    const targetPreboardingID = preboardingID || existingRequest.preboardingID;
+    const targetPreboardingWhere = getPreboardingTenantWhere(
+      req.userDetails,
+      targetPreboardingID
+    );
+    const targetPreboarding = targetPreboardingWhere
+      ? await Preboarding.findOne({
+          where: targetPreboardingWhere,
+          attributes: ["companyMasterID"],
+        })
+      : null;
+    if (!targetPreboarding) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    if (userMasterID) {
+      const assignedUser = await UserMaster.findOne({
+        where: {
+          userMasterID,
+          companyMasterId: targetPreboarding.companyMasterID,
+          status: 1,
+        },
+        attributes: ["userMasterID"],
+      });
+      if (!assignedUser) {
+        return res.status(403).json({ msg: "Authorization Denied!" });
+      }
+    }
+
     await PreboardingRequest.update(
       {
         userMasterID,
@@ -296,7 +402,10 @@ exports.postUpdatePreboardingRequest = async (req, res, next) => {
         requeststatus,
       },
       {
-        where: { preboardingRequestID: preboardingRequestID },
+        where: {
+          preboardingRequestID,
+          preboardingID: existingRequest.preboardingID,
+        },
         user: req.userDetails,
       }
     );
@@ -317,6 +426,19 @@ exports.postUpdatePreboardingRequest = async (req, res, next) => {
 
 exports.getPreboardingRequestByPreboardingId = async (req, res, next) => {
   try {
+    const preboardingWhere = getPreboardingTenantWhere(
+      req.userDetails,
+      req.params.id
+    );
+    if (
+      !preboardingWhere ||
+      !(await Preboarding.findOne({
+        where: preboardingWhere,
+        attributes: ["preboardingID"],
+      }))
+    ) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
     const getAllPreboardingRequest = await PreboardingRequest.findAll({
       where: {
         preboardingID: req.params.id,

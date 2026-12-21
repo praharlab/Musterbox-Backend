@@ -1,16 +1,16 @@
 const express = require('express');
+const path = require('path');
 
 const app = express();
 
 require('dotenv').config();
 const cors = require('cors');
 const morgan = require('morgan');
-const bodyParser = require('body-parser');
 const http = require('http');
 const { Server } = require('socket.io');
 const cron = require('node-cron');
+const setupCron = require('./cron');
 const sequelize = require('./config/database');
-require('./cron');
 const { errorMessage } = require('./response_message/message');
 const { statusCodes } = require('./utils/commonVars');
 const UserMaster = require('./models/userMaster');
@@ -18,49 +18,60 @@ const UserChats = require('./models/userChats');
 const { sendNotification } = require('./utils/commonUtilFunctions');
 const { initialiseChatbotSocket } = require('./socket/chatbot');
 const { verifyAuthForSocket } = require('./middleware/socketAuth');
-const { changeOnlineStatus, sendNotificationToInactiveUser } = require('./socket/tracking.utils')
+const {
+  changeOnlineStatus,
+  sendNotificationToInactiveUser,
+} = require('./socket/tracking.utils');
+
 const {
   scheduleNotifications,
 } = require('./controllers/punchInOutNotificationSchedule.controller');
 const { scheduleMail } = require('./controllers/autoMailSchedule.controller');
-const port = 3000;
-const socketport = 3210;
-// const port = 3500;
-// const socketport = 3510;
-const path = require('path');
+const { getPort, getHost, getCorsOrigin } = require('./config/runtime');
 const { ProjectName } = require('./utils/labelUtils');
-const jwt = require('jsonwebtoken');
+const { requireJsonContentType } = require('./middleware/tpMirrorRequest');
+const {
+  createPublicCompanyLogoMiddleware,
+} = require('./middleware/publicCompanyLogo');
 
-app.use(cors());
-app.use(bodyParser.json({ limit: '500mb' }));
-app.use(express.json());
+const port = getPort(process.env.PORT);
+const host = getHost(process.env.HOST);
+const corsOrigin = getCorsOrigin(process.env);
+const isProduction = process.env.NODE_ENV === 'production';
+
+app.use(cors({ origin: corsOrigin }));
 app.use(
-  bodyParser.urlencoded({
-    limit: '500mb',
+  '/tpMirror',
+  requireJsonContentType,
+  express.json({
+    limit: '16mb',
+  })
+);
+app.use(express.json({ limit: '16mb' }));
+app.use(
+  express.urlencoded({
+    limit: '16mb',
     extended: true,
-    parameterLimit: 50000,
+    parameterLimit: 1000,
   })
 );
 app.use(express.static('public'));
-app.use(morgan('combined'));
-
-app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader(
-    'Access-Control-Allow-Methods',
-    'OPTIONS, GET, POST, PUT, PATCH, DELETE'
-  );
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'Origin, X-Requested-With, Content-Type, Accept'
-  );
-  next();
-});
+morgan.token('path', (req) => req.path);
+app.use(
+  morgan(
+    ':remote-addr :method :path :status :res[content-length] :response-time ms'
+  )
+);
 app.use(
   '/bootstrap',
   express.static(`${__dirname}/node_modules/bootstrap/dist`)
 );
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+app.use(
+  '/uploads/company/logo',
+  createPublicCompanyLogoMiddleware(
+    path.join(__dirname, 'uploads/company/logo')
+  )
+);
 app.use('/css', express.static(path.join(__dirname, 'css')));
 
 app.use(
@@ -70,10 +81,29 @@ app.use(
 
 require('./router')(app);
 
+app.get('/health/ready', async (_req, res) => {
+  try {
+    await sequelize.authenticate();
+    return res.status(200).json({ status: 'ready' });
+  } catch (_error) {
+    return res.status(503).json({ status: 'not_ready' });
+  }
+});
+
 app.use((error, req, res, next) => {
-  console.log('Error in middleware ==>', error);
-  const status = error.statusCode || statusCodes.INTERNAL_SERVER;
-  const message = error.message || errorMessage.INTERNAL_SERVER_ERROR;
+  if (res.headersSent) {
+    return next(error);
+  }
+  const status =
+    error.statusCode || error.status || statusCodes.INTERNAL_SERVER;
+  const message =
+    isProduction && status >= 500
+      ? errorMessage.INTERNAL_SERVER_ERROR
+      : error.message || errorMessage.INTERNAL_SERVER_ERROR;
+  console.error(
+    `Request failed with status ${status} for ${req.method} ${req.path}:`,
+    error.stack || error.message
+  );
   return res.status(status).json({ status, message });
 });
 
@@ -84,76 +114,93 @@ app.get('/', (req, res) => {
 const clients = {};
 const userListClients = {};
 const trackingUserList = {};
-
-sequelize
-  .authenticate()
-  //.sync()
-  .then((result) => {
-    app.listen(port);
-    console.log(
-      'Database connection is established and app is now running on port:',
-      port
-    );
-  })
-  .catch((err) => {
-    console.log('error connecting to database', Date.now());
-    console.log(err);
-  });
-
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' } });
+const io = new Server(server, { cors: { origin: corsOrigin } });
 
 io.use(verifyAuthForSocket).on('connection', (socket) => {
   console.log(socket.id, 'has joined');
+  const authenticatedUserID = Number(socket.userDetails.userMasterId);
+  const authenticatedCompanyID = Number(socket.userDetails.companyMasterId);
 
-  socket.on('register', async (user) => {
-    console.log("User Added in tracking list :", user.userId, socket.id)
+  const findSameCompanyUser = (userMasterID) => {
+    const targetUserID = Number(userMasterID);
+    if (!Number.isSafeInteger(targetUserID) || targetUserID <= 0) {
+      return null;
+    }
+
+    return UserMaster.findOne({
+      where: {
+        userMasterID: targetUserID,
+        companyMasterId: authenticatedCompanyID,
+        status: 1,
+      },
+      attributes: ['userMasterID'],
+      raw: true,
+    });
+  };
+
+  socket.on('register', async () => {
+    console.log('User Added in tracking list :', authenticatedUserID, socket.id);
 
     const socketIds = Object.keys(trackingUserList).filter(
-      key => trackingUserList[key] === user.userId
+      (key) => trackingUserList[key] === authenticatedUserID
     );
-    delete trackingUserList[socketIds];
+    socketIds.forEach((key) => delete trackingUserList[key]);
 
-    trackingUserList[socket.id] = user.userId;
-    await changeOnlineStatus(user.userId, 1); // Update isOnline to 1
+    trackingUserList[socket.id] = authenticatedUserID;
+    await changeOnlineStatus(authenticatedUserID, 1); // Update isOnline to 1
   });
 
-  socket.on('punch_out', async (user) => {
-    console.log("User Deleted from tracking list :", user.userId)
+  socket.on('punch_out', async () => {
+    console.log('User Deleted from tracking list :', authenticatedUserID);
     delete trackingUserList[socket.id];
-    await changeOnlineStatus(user.userId, 0);
+    await changeOnlineStatus(authenticatedUserID, 0);
   });
 
   socket.on('chatbot', async (message) =>
     initialiseChatbotSocket(socket, message)
   );
 
-  socket.on('signin', (id) => {
-    console.log(`Socket :: App.js :: socket.on('signin') :: In listening event with data (id : ${id})`);
-    clients[id] = socket;
+  socket.on('signin', () => {
+    console.log(
+      `Socket :: App.js :: socket.on('signin') :: In listening event with data (id : ${authenticatedUserID})`
+    );
+    clients[authenticatedUserID] = socket;
   });
 
-  socket.on('listSignin', async (id) => {
-    userListClients[id] = socket;
+  socket.on('listSignin', () => {
+    userListClients[authenticatedUserID] = socket;
   });
 
-  socket.on('deleteMessage', (msg) => {
-    console.log(msg);
-    const { targetId } = msg;
-    if (clients[targetId]) {
-      clients[(console.log('sending delete msg '), targetId)].emit(
-        'deleteMessage',
-        msg
-      );
+  socket.on('deleteMessage', async (msg) => {
+    const target = await findSameCompanyUser(msg?.targetId);
+    if (!target) {
+      return;
+    }
+    const safeMessage = {
+      ...msg,
+      senderId: authenticatedUserID,
+      targetId: target.userMasterID,
+    };
+    if (clients[target.userMasterID]) {
+      clients[target.userMasterID].emit('deleteMessage', safeMessage);
     }
   });
 
   socket.on('message', async (msg) => {
-    console.log(msg);
-    const { targetId } = msg;
+    const target = await findSameCompanyUser(msg?.targetId);
+    if (!target) {
+      return;
+    }
+    const targetId = target.userMasterID;
+    const safeMessage = {
+      ...msg,
+      senderId: authenticatedUserID,
+      targetId,
+    };
     if (clients[targetId]) {
-      clients[(console.log('sending msg '), targetId)].emit('message', msg);
-      console.log('calling func', msg.senderId, targetId);
+      clients[targetId].emit('message', safeMessage);
+      console.log('calling func', authenticatedUserID, targetId);
       const updatetoseen = async () => {
         await UserChats.update(
           {
@@ -161,7 +208,7 @@ io.use(verifyAuthForSocket).on('connection', (socket) => {
           },
           {
             where: {
-              senderID: msg.senderId,
+              senderID: authenticatedUserID,
               receiverID: targetId,
             },
           }
@@ -171,54 +218,32 @@ io.use(verifyAuthForSocket).on('connection', (socket) => {
     } else if (userListClients[targetId]) {
       userListClients[(console.log('sending list msg '), targetId)].emit(
         'message',
-        msg
+        safeMessage
       );
 
-      const getSender = await UserMaster.findOne({
-        raw: true,
-        where: {
-          userMasterID: msg.senderId,
-          status: 1,
-        },
-      });
-      let name = '';
-      if (getSender) {
-        name = getSender.displayName;
-      }
       const notification = {
-        title: name,
-        body: msg.message,
+        title: socket.userDetails.userName,
+        body: safeMessage.message,
         // // isScheduled:true,
         // scheduledTime: new Date().toISOString(),
       };
       const data = {
         screen: 'chat',
-        senderID: msg.senderId.toString(),
+        senderID: authenticatedUserID.toString(),
         isScheduled: String(true),
         scheduledTime: new Date().toISOString(),
       };
       await sendNotification(targetId, notification, data);
     } else {
-      const getSender = await UserMaster.findOne({
-        raw: true,
-        where: {
-          userMasterID: msg.senderId,
-          status: 1,
-        },
-      });
-      let name = '';
-      if (getSender) {
-        name = getSender.displayName;
-      }
       const notification = {
-        title: name,
-        body: msg.message,
+        title: socket.userDetails.userName,
+        body: safeMessage.message,
         // // isScheduled:true,
         // scheduledTime: new Date().toISOString(),
       };
       const data = {
         screen: 'chat',
-        senderID: msg.senderId.toString(),
+        senderID: authenticatedUserID.toString(),
         isScheduled: String(true),
         scheduledTime: new Date().toISOString(),
       };
@@ -226,8 +251,7 @@ io.use(verifyAuthForSocket).on('connection', (socket) => {
     }
   });
 
-  socket.on('listDisconnect', (id) => {
-    console.log('got list event', id);
+  socket.on('listDisconnect', () => {
     const clientId = Object.keys(userListClients).find(
       (id) => userListClients[id] === socket
     );
@@ -258,15 +282,39 @@ io.use(verifyAuthForSocket).on('connection', (socket) => {
   });
 });
 
-server.listen(socketport, '0.0.0.0', async () => {
-  if (process.env.NODE_ENV === 'production') {
-    await scheduleNotifications();
-    await scheduleMail();
-  }
-  console.log(`server started on `, socketport);
-  console.log(`Number of crons setup ${cron.getTasks().size}`);
-  console.log('List of scheduled crons: ');
-  cron.getTasks().forEach((e) => {
-    console.log(e.options.name);
-  });
+server.on('error', (error) => {
+  console.error('HTTP server failed to start:', error.message);
+  process.exitCode = 1;
 });
+
+const startServer = async () => {
+  try {
+    await sequelize.authenticate();
+  } catch (error) {
+    console.error(
+      'Database authentication failed; the application will not start:',
+      error.message
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  setupCron();
+  server.listen(port, host, async () => {
+    console.log(
+      'Database connection is established and app is now running on port:',
+      port
+    );
+    if (isProduction) {
+      await scheduleNotifications();
+      await scheduleMail();
+    }
+    console.log(`Number of crons setup ${cron.getTasks().size}`);
+    console.log('List of scheduled crons: ');
+    cron.getTasks().forEach((task) => {
+      console.log(task.options.name);
+    });
+  });
+};
+
+startServer();

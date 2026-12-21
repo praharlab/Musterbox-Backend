@@ -41,6 +41,21 @@ const configureMulter = (destination, fileSize, allowedFileTypes) => {
   });
 };
 
+const configureMulterMemory = (fileSize, allowedFileTypes) =>
+  multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize,
+    },
+    fileFilter: (req, file, cb) => {
+      if (allowedFileTypes.includes(file.mimetype)) {
+        cb(null, true);
+      } else {
+        cb(new Error(`Only ${allowedFileTypes} filetypes are allowed!`));
+      }
+    },
+  });
+
 const configureMulterMultipleNames = (
   destination,
   fileSize,
@@ -94,6 +109,7 @@ const handleMulterErrors = (err, req, res, next) => {
 
 module.exports = {
   configureMulter,
+  configureMulterMemory,
   handleMulterErrors,
   configureMulterMultipleNames,
 };

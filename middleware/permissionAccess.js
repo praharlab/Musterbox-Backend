@@ -4,11 +4,25 @@ const UserMaster = require("../models/userMaster");
 const { roleType, companyAccessType } = require("../utils/dbUtils");
 const RoleMaster = require("../models/roleMaster");
 const Sequelize = require("sequelize");
-const { fetchChildCompanies } = require("../utils/commonQueries");
 const RoleMasterBranchWise = require("../models/roleMasterBranchWise");
 const BranchMaster = require("../models/branchMaster");
 const EmployeeBranch = require("../models/employeeBranch");
 const UserRole = require("../models/userRole");
+
+function getPermissionScopeSignature(req) {
+  const fields = ["companyMasterID", "branchMasterID", "userMasterID"];
+  const sources = [req.body || {}, req.query || {}, req.params || {}];
+
+  return JSON.stringify(
+    fields.map((field) =>
+      sources.map((source) =>
+        Object.prototype.hasOwnProperty.call(source, field)
+          ? source[field]
+          : null
+      )
+    )
+  );
+}
 
 /**
  * Verifies the token received in the header of each request
@@ -24,6 +38,15 @@ function checkHasAccess(id1, id2) {
 }
 
 async function permissionAccess(req, res, next) {
+  if (req.platformProvisioningAuthorized) {
+    return next();
+  }
+
+  const scopeSignature = getPermissionScopeSignature(req);
+  if (req.permissionAccessScopeSignature === scopeSignature) {
+    return next();
+  }
+
   try {
     const userMasterId = req.userDetails.userMasterId;
     let userDetails = await UserMaster.findOne({
@@ -53,19 +76,13 @@ async function permissionAccess(req, res, next) {
 
     userDetails = userDetails.toJSON();
 
-    if (
-      userDetails &&
-      (userDetails.admin == 2 ||
-        userDetails.admin == 3 ||
-        userDetails.admin == 4)
-    ) {
-      next();
-      return;
+    if (userDetails && Number(userDetails.admin) === 2) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
     }
 
     const role = {
       roleType: roleType.COMPANY_WISE,
-      companyAccessType: companyAccessType.OWN_PLUS_CHILD_COMPANY,
+      companyAccessType: companyAccessType.OWN_COMPANY,
     };
 
     if (
@@ -82,15 +99,9 @@ async function permissionAccess(req, res, next) {
       role.companyAccessType = companyAccessType.OWN_COMPANY;
     }
 
-    let accessibleCompanies = [];
+    const accessibleCompanies = [+req.userDetails.companyMasterId];
     let accessibleBranches = [];
     let accessibleUsers = [];
-
-    if (role.companyAccessType == companyAccessType.OWN_PLUS_CHILD_COMPANY)
-      accessibleCompanies = await fetchChildCompanies(
-        req.userDetails.companyMasterId
-      );
-    accessibleCompanies.push(+req.userDetails.companyMasterId);
 
     if (role.roleType == roleType.BRANCH_WISE) {
       if (
@@ -181,7 +192,8 @@ async function permissionAccess(req, res, next) {
       }
     }
 
-    next();
+    req.permissionAccessScopeSignature = scopeSignature;
+    return next();
   } catch (err) {
     return res.status(403).json({ msg: "Authorization Denied!" });
   }

@@ -50,6 +50,7 @@ const {
   accessibleUsers,
   asiaKolkataDateTime,
 } = require('../utils/commonUtilFunctions');
+const { hasSalaryFeatures } = require('../config/productConfiguration');
 const companyMaster = require('../models/companyMaster');
 
 const puppeteer = require('puppeteer');
@@ -1915,7 +1916,7 @@ exports.profileStatus = async (req, res, next) => {
     const checkCompnaySubscription =
       await checkSubscriptionPlanExpiration(companyMasterId);
 
-    if (checkCompnaySubscription.productMasterID != 9) {
+    if (hasSalaryFeatures(checkCompnaySubscription.productMasterID)) {
       // Salary policy
 
       const salarypolicy = await employeeSalaryPolicy(userMasterID, date);

@@ -42,12 +42,13 @@ There is **no single envelope**. The RN client must handle three styles:
 |---|---|---|---|
 | **Legacy (most modules)** | auth, attendance, leave, payroll, expense, visits, tasks… | `{ status: 200, message: "…", data: …, totalcount? }` | **HTTP 200 even for business errors**; the real outcome is `body.status` (200/400/401/500/501). Example: wrong password → HTTP 200, `{status:400, message:"Please enter valid loginid and password.", data:{}}` |
 | **REST-style v1** | `/ticket`, `/policyDocument`, `/employeeGatepass`, PMS (`/goal`, `/employeeGoal`, `/employeePerformanceReview`…), `/sentimentPunchIn` | `{ message, data, totalcount, page, pageSize }` — **no `status` field** | Real HTTP codes (200/400/404) |
-| **Middleware / infrastructure** | VT / PA denial | `{ msg: "Authorization Denied!" }` | **HTTP 403** (note: `msg`, not `message`) |
+| **Middleware / infrastructure** | Invalid, expired, or revoked token | `{ msg: "Authorization Denied!", code: "AUTHENTICATION_REQUIRED" }` | **HTTP 403** |
+| | Permission or platform-scope denial | `{ msg: "Authorization Denied!" }` | **HTTP 403** |
 | | Joi validation (`middleware/validateSchema.js`) | `{ message }` | HTTP 400 |
 | | Multer upload error (`middleware/multer.js` `handleMulterErrors`) | `{ message }` | HTTP 400 |
 | | Global error handler (`app.js`) | `{ status, message }` | `error.statusCode` or 500 |
 
-**Rule for the client:** success ⇔ `HTTP 2xx` **and** (`body.status` is absent **or** `body.status == 200`). Treat `HTTP 403` as "token invalid/expired or out of scope". Treat `body.status == 401` with message `"Please update app version."` as a forced-update signal (see §2.7).
+**Rule for the client:** success ⇔ `HTTP 2xx` **and** (`body.status` is absent **or** `body.status == 200`). Treat HTTP 403 as an expired/invalid authentication session only when `body.code == "AUTHENTICATION_REQUIRED"`; a plain `{msg: "Authorization Denied!"}` is an authorization or scope denial. Treat `body.status == 401` with message `"Please update app version."` as a forced-update signal (see §2.7).
 
 Messages live in `response_message/message.js` (e.g. `userlogin`, `usernotfound`, `userdeactive`, `usersubscribeplan`, `versionnotmatch`).
 
@@ -1073,7 +1074,7 @@ Use build-time env (e.g. `react-native-config`) per environment. Ask ops whether
 ### 15.2 Auth flow and storage
 - Store the JWT (and later refresh token) in **Keychain/Keystore** (e.g. `react-native-keychain`), never AsyncStorage.
 - Keep `userid` and `companyid` from login in memory plus secure storage; inject them into requests that need them.
-- On app start: token present → `dashboardcheck` → if 403, go to Login; if version message, go to Force Update.
+- On app start: token present → `dashboardcheck` → if HTTP 403 has `code === "AUTHENTICATION_REQUIRED"`, go to Login; a plain 403 is an authorization denial; if version message, go to Force Update.
 
 ### 15.3 HTTP client
 One `axios` instance (already a common RN choice; `fetch` is fine too):
@@ -1091,7 +1092,8 @@ function unwrap(res) {
 }
 ```
 - Global handling:
-  - HTTP **403** or `body.msg === "Authorization Denied!"` → clear session, go to Login.
+  - HTTP **403** with `body.code === "AUTHENTICATION_REQUIRED"` → clear session, go to Login.
+  - Plain HTTP **403** `{msg: "Authorization Denied!"}` → show an authorization denial without clearing the session.
   - `body.status === 401` and message `"Please update app version."` → Force Update screen.
   - `body.status === 401` with subscription/company messages → blocking "account inactive" screen.
   - HTTP 400 `{message}` → form validation message.

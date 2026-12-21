@@ -5,6 +5,7 @@ const JoiningDocumentType = require('../models/joiningDocumentType');
 const Designation = require('../models/designation');
 const DesignationWiseDocument = require('../models/designationWiseDocument');
 const PrebordingDocument = require('../models/prebordingDocument');
+const { getPreboardingTenantWhere } = require('../utils/preboardingAccess');
 
 exports.addDocs = async (req, res, next) => {
   const transaction = await sequelize.transaction();
@@ -13,11 +14,27 @@ exports.addDocs = async (req, res, next) => {
     const preboardingID = +formData[`preboardingID`];
     const files = req.files;
     const preboardingDocumnetData = [];
+    const preboardingWhere = getPreboardingTenantWhere(
+      req.userDetails,
+      preboardingID
+    );
+    if (!preboardingWhere) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
     const record = await Preboarding.findOne({
-      where: { preboardingID, docUploadStatus: 2 },
+      where: {
+        ...preboardingWhere,
+      },
     });
 
+    if (!record) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
     if (record?.docUploadStatus == 2) {
+      await transaction.rollback();
       return res.status(200).json({
         status: 200,
         message: 'Looks like you Already uploaded the documents.',
@@ -48,7 +65,7 @@ exports.addDocs = async (req, res, next) => {
 
     await Preboarding.update(
       { docUploadStatus: 2 },
-      { where: { preboardingID } }
+      { where: { preboardingID }, transaction }
     );
     await transaction.commit();
 
@@ -64,6 +81,22 @@ exports.addDocs = async (req, res, next) => {
 exports.getByPreBordingId = async (req, res, next) => {
   try {
     const preboardingID = +req.params.id;
+    const preboardingWhere = getPreboardingTenantWhere(
+      req.userDetails,
+      preboardingID
+    );
+    if (!preboardingWhere)
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    const preboarding = await Preboarding.findOne({
+      where: {
+        ...preboardingWhere,
+      },
+    });
+
+    if (!preboarding) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
     const { rows: getDocumentByPrebordingId, count } =
       await PrebordingDocument.findAndCountAll({
         // raw: true,

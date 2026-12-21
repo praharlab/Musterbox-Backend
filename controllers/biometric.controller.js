@@ -25,6 +25,25 @@ const AttendancePolicy = require('../models/attendancePolicy');
 const { dir } = require('console');
 const getbioMetricsConfig = require('../config/biometricIntegrationdb');
 const { Op, fn, col } = require('sequelize');
+const { roleType } = require('../utils/dbUtils');
+const {
+  normalizeDynamicPunch,
+  normalizeAaryavartPunch,
+  normalizeCommissionItem,
+} = require('../utils/biometricSyncValidation');
+const {
+  getAuthorizedBiometricIntegration,
+  validateSerialAgainstIntegration,
+  validateSqlIdentifier,
+  trustedAuditIdentity,
+  getUpstreamTimeoutMs,
+  controlledUpstreamError,
+  runMssqlTransaction,
+  insertMssqlPunchOnce,
+  isBiometricTestingEnabled,
+  requireBiometricAdmin,
+  authenticatedCompanyId,
+} = require('../utils/biometricSecurity');
 const HrLeaveMonthlyTrans = require('../models/hrLeavesMonthlyTrans');
 const Shift = require('../models/shift');
 const SN_Code = require('../models/sn_code');
@@ -61,6 +80,7 @@ const {
   roundToNearestHour,
   getShiftData,
   deleteOvertimeForAttendance,
+  accessibleUsers,
 } = require('../utils/commonUtilFunctions');
 const { at } = require('lodash');
 const { off } = require('process');
@@ -71,6 +91,99 @@ const {
   genrateDemoExcelForBiometricAttendance,
 } = require('../utils/exportData');
 const CanteenLogs = require('../models/canteenLogs');
+
+function getBiometricTenantAccess(userDetails, requestedCompanyID) {
+  const isPlatformSuperAdmin = Number(userDetails && userDetails.admin) === 2;
+  if (isPlatformSuperAdmin) {
+    return null;
+  }
+
+  const rawCompanyIDs =
+    userDetails && userDetails.accessibleCompanies !== undefined
+      ? userDetails.accessibleCompanies
+      : [userDetails && userDetails.companyMasterId];
+  const accessibleCompanies = [
+    ...new Set(
+      (Array.isArray(rawCompanyIDs) ? rawCompanyIDs : [rawCompanyIDs])
+        .map(Number)
+        .filter((id) => Number.isSafeInteger(id) && id > 0)
+    ),
+  ];
+  const isBranchScoped =
+    !isPlatformSuperAdmin &&
+    userDetails &&
+    userDetails.role &&
+    userDetails.role.roleType === roleType.BRANCH_WISE;
+  const rawBranchIDs = userDetails && userDetails.accessibleBranches;
+  const accessibleBranches = [
+    ...new Set(
+      (Array.isArray(rawBranchIDs) ? rawBranchIDs : [rawBranchIDs])
+        .map(Number)
+        .filter((id) => Number.isSafeInteger(id) && id > 0)
+    ),
+  ];
+  const targetCompanyID = Number(requestedCompanyID);
+
+  if (
+    (requestedCompanyID !== undefined &&
+      (!Number.isSafeInteger(targetCompanyID) || targetCompanyID <= 0)) ||
+    (!isPlatformSuperAdmin &&
+      (!accessibleCompanies.length ||
+        (requestedCompanyID !== undefined &&
+          !accessibleCompanies.includes(targetCompanyID)))) ||
+    (isBranchScoped && !accessibleBranches.length)
+  ) {
+    return null;
+  }
+
+  return {
+    isPlatformSuperAdmin,
+    isBranchScoped,
+    accessibleCompanies,
+    accessibleBranches,
+  };
+}
+
+function getBiometricUserInclude(access, companyMasterID) {
+  const include = {
+    model: userMaster,
+    as: 'userMaster',
+    required: true,
+    where: { companyMasterId: Number(companyMasterID) },
+  };
+  if (access.isBranchScoped) {
+    include.include = [
+      accessibleUsers({
+        accessibleBranches: access.accessibleBranches,
+      }).include,
+    ];
+  }
+  return include;
+}
+
+async function getCompanyBiometricCodes(companyMasterId) {
+  const employees = await EmployeeJoiningDetails.findAll({
+    attributes: ['biometricCode'],
+    where: {
+      status: 1,
+      biometricCode: { [Sequelize.Op.ne]: null },
+    },
+    include: [
+      {
+        model: UserMaster,
+        attributes: [],
+        required: true,
+        where: { companyMasterId, status: 1 },
+      },
+    ],
+  });
+  return new Set(
+    employees
+      .map((employee) => employee.biometricCode)
+      .filter(Boolean)
+      .map((code) => String(code).trim())
+  );
+}
 
 exports.fulldayhalfdaycalculation = async (req, res, next) => {
   try {
@@ -197,36 +310,40 @@ exports.DynamicData = async (req, res, next) => {
   try {
     let incount = 0;
     let outcount = 0;
-    let userDate;
-    let dt = new Date();
-    let lastdate = new Date(dt.getFullYear(), dt.getMonth() + 1, 0);
-    let month =
-      lastdate.getMonth() + 1 > 9
-        ? lastdate.getMonth() + 1
-        : '0' + (lastdate.getMonth() + 1);
-    userDate =
-      new Date().getDate() + '/' + month + '/' + lastdate.getFullYear();
-    let firstdate = '01/' + month + '/' + lastdate.getFullYear();
-    if (new Date().getDate() < 10) {
-      lastdate = '0' + userDate;
-    } else {
-      lastdate = userDate;
-    }
+    const now = new Date();
+    const monthStart = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    const month = String(monthStart.getMonth() + 1).padStart(2, '0');
+    const firstdate = `01/${month}/${monthStart.getFullYear()}`;
+    const lastdate = `${String(now.getDate()).padStart(2, '0')}/${month}/${monthStart.getFullYear()}`;
 
-    var basicauth = process.env.ETIMEOFFICE_INOUT_AUTH;
-    let res1 = await axios.get(
-      `${process.env.ETIMEOFFICE_BASE_URL}/api/DownloadInOutPunchData?Empcode=ALL&FromDate=` +
-        firstdate +
-        '&ToDate=' +
-        lastdate,
-      {
-        auth: {
-          username: basicauth,
-          password: process.env.ETIMEOFFICE_INOUT_PASSWORD,
-        },
-      }
-    );
-    var apidata = res1.data.InOutPunchData;
+    const basicauth = process.env.ETIMEOFFICE_INOUT_AUTH;
+    let response;
+    try {
+      response = await axios.get(
+        `${process.env.ETIMEOFFICE_BASE_URL}/api/DownloadInOutPunchData?Empcode=ALL&FromDate=` +
+          firstdate +
+          '&ToDate=' +
+          lastdate,
+        {
+          timeout: getUpstreamTimeoutMs(),
+          maxRedirects: 0,
+          maxContentLength: 5 * 1024 * 1024,
+          maxBodyLength: 5 * 1024 * 1024,
+          auth: {
+            username: basicauth,
+            password: process.env.ETIMEOFFICE_INOUT_PASSWORD,
+          },
+        }
+      );
+    } catch (error) {
+      return next(controlledUpstreamError(error));
+    }
+    const apidata = response.data && response.data.InOutPunchData;
+    if (!Array.isArray(apidata)) {
+      const error = new Error('Invalid biometric service response');
+      error.statusCode = 502;
+      throw error;
+    }
 
     if (apidata.length == 0) {
       return res.status(200).json({
@@ -236,103 +353,53 @@ exports.DynamicData = async (req, res, next) => {
       });
     }
 
+    const companyCodes = await getCompanyBiometricCodes(
+      req.userDetails.companyMasterId
+    );
+    const punches = apidata
+      .map(normalizeDynamicPunch)
+      .filter((punch) => companyCodes.has(punch.employeeCode));
     const DynamicAttendanceConfig = getbioMetricsConfig(false);
-    for (var i = 0; i < apidata.length; i++) {
-      if (apidata[i].INTime != '--:--') {
-        incount = incount + 1;
-        const originalDate = apidata[i].DateString;
-        const parts = originalDate.split('/');
-        const convertedDate = parts[2] + '-' + parts[1] + '-' + parts[0];
-        apidata[i].INTime = apidata[i].INTime + ':00';
-        let finalDateTime = convertedDate + ' ' + apidata[i].INTime;
-        finalDateTime = new Date(finalDateTime).toLocaleString('en-US', {
-          timeZone: 'Asia/Kolkata',
-        });
+    await runMssqlTransaction(sql, DynamicAttendanceConfig, async (transaction) => {
+      for (let index = 0; index < punches.length; index += 1) {
+        const punch = punches[index];
+        if (punch.inTime) {
+          incount += 1;
+          const dateTime = `${punch.date}T${punch.inTime}`;
+          await insertMssqlPunchOnce(
+            transaction,
+            sql,
+            'DynamicAutoloomsPunchLog',
+            {
+              employeeCode: punch.employeeCode,
+              logdate: punch.date,
+              logtime: punch.inTime,
+              logdatetime: dateTime,
+            },
+            'dynamic1',
+            'IN'
+          );
+        }
 
-        var inputDate = new Date(finalDateTime);
-        var year = inputDate.getFullYear();
-        var month1 = String(inputDate.getMonth() + 1).padStart(2, '0');
-        var day = String(inputDate.getDate()).padStart(2, '0');
-        var hour = String(inputDate.getHours()).padStart(2, '0');
-        var minute = String(inputDate.getMinutes()).padStart(2, '0');
-        var formattedDate = `${year}-${month1}-${day}T${hour}:${minute}:00`;
-
-        finalDateTime = formattedDate;
-
-        let queryString =
-          "select * from DynamicAutoloomsPunchLog where logdatetime='" +
-          finalDateTime +
-          "' and EmployeeCode='" +
-          apidata[i].Empcode +
-          "'";
-        let pool = await sql.connect(DynamicAttendanceConfig);
-        let result = await pool.request().query(queryString);
-
-        if (result.length == 0) {
-          let insertqueryString =
-            "INSERT INTO [dbo].[DynamicAutoloomsPunchLog] ([EmployeeCode], [logdate], [logtime], [logdatetime], [Serialnumber], [InOut], [DataUploaded]) VALUES ('" +
-            apidata[i].Empcode +
-            "', '" +
-            convertedDate +
-            "', '" +
-            apidata[i].INTime +
-            "', '" +
-            finalDateTime +
-            "', 'dynamic1', 'IN', 0);";
-
-          let pool1 = await sql.connect(DynamicAttendanceConfig);
-          let insertresult = await pool1.request().query(insertqueryString);
+        if (punch.outTime) {
+          outcount += 1;
+          const dateTime = `${punch.date}T${punch.outTime}`;
+          await insertMssqlPunchOnce(
+            transaction,
+            sql,
+            'DynamicAutoloomsPunchLog',
+            {
+              employeeCode: punch.employeeCode,
+              logdate: punch.date,
+              logtime: punch.outTime,
+              logdatetime: dateTime,
+            },
+            'dynamic1',
+            'OUT'
+          );
         }
       }
-
-      if (apidata[i].OUTTime != '--:--') {
-        outcount = outcount + 1;
-        const originalDate = apidata[i].DateString;
-        const parts = originalDate.split('/');
-        const convertedDate = parts[2] + '-' + parts[1] + '-' + parts[0];
-
-        apidata[i].OUTTime = apidata[i].OUTTime + ':00';
-        let finalDateTime = convertedDate + ' ' + apidata[i].OUTTime;
-        finalDateTime = new Date(finalDateTime).toLocaleString('en-US', {
-          timeZone: 'Asia/Kolkata',
-        });
-
-        var inputDate = new Date(finalDateTime);
-        var year = inputDate.getFullYear();
-        var month1 = String(inputDate.getMonth() + 1).padStart(2, '0');
-        var day = String(inputDate.getDate()).padStart(2, '0');
-        var hour = String(inputDate.getHours()).padStart(2, '0');
-        var minute = String(inputDate.getMinutes()).padStart(2, '0');
-        var formattedDate = `${year}-${month1}-${day}T${hour}:${minute}:00`;
-
-        finalDateTime = formattedDate;
-
-        let queryString =
-          "select * from DynamicAutoloomsPunchLog where logdatetime='" +
-          finalDateTime +
-          "' and EmployeeCode='" +
-          apidata[i].Empcode +
-          "'";
-        let pool = await sql.connect(DynamicAttendanceConfig);
-        let result = await pool.request().query(queryString);
-
-        if (result.length == 0) {
-          let insertqueryString =
-            "INSERT INTO [dbo].[DynamicAutoloomsPunchLog] ([EmployeeCode], [logdate], [logtime], [logdatetime], [Serialnumber], [InOut], [DataUploaded]) VALUES ('" +
-            apidata[i].Empcode +
-            "', '" +
-            convertedDate +
-            "', '" +
-            apidata[i].OUTTime +
-            "', '" +
-            finalDateTime +
-            "', 'dynamic1', 'OUT', 0);";
-
-          let pool1 = await sql.connect(DynamicAttendanceConfig);
-          let insertresult = await pool1.request().query(insertqueryString);
-        }
-      }
-    }
+    });
 
     return res.status(200).json({
       status: 200,
@@ -341,35 +408,46 @@ exports.DynamicData = async (req, res, next) => {
       data: incount + outcount,
     });
   } catch (err) {
-    next(err);
+    if (err && (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT')) {
+      return next(controlledUpstreamError(err));
+    }
+    return next(err);
   }
 };
 
 exports.AaryavartData = async (req, res, next) => {
   try {
     const currentDate = new Date();
+    const month = String(currentDate.getMonth() + 1).padStart(2, '0');
+    const formattedDate = `${month}${currentDate.getFullYear()}`;
 
-    // Extract the month and year
-    const month = currentDate.getMonth() + 1; // Adding 1 because months are zero-based
-    const year = currentDate.getFullYear();
-
-    // Create the formatted string "MMYYYY"
-    const formattedDate = `${month < 10 ? '0' : ''}${month}${year}`;
-    console.log(formattedDate, 'Dates');
-
-    var basicauth = process.env.ETIMEOFFICE_LASTPUNCH_AUTH;
-    let res1 = await axios.get(
-      `${process.env.ETIMEOFFICE_BASE_URL}/api/DownloadLastPunchData?Empcode=ALL&LastRecord=` +
-        formattedDate +
-        '$0',
-      {
-        auth: {
-          username: basicauth,
-          password: process.env.ETIMEOFFICE_LASTPUNCH_PASSWORD,
-        },
-      }
-    );
-    var apidata = res1.data.PunchData;
+    const basicauth = process.env.ETIMEOFFICE_LASTPUNCH_AUTH;
+    let response;
+    try {
+      response = await axios.get(
+        `${process.env.ETIMEOFFICE_BASE_URL}/api/DownloadLastPunchData?Empcode=ALL&LastRecord=` +
+          formattedDate +
+          '$0',
+        {
+          timeout: getUpstreamTimeoutMs(),
+          maxRedirects: 0,
+          maxContentLength: 5 * 1024 * 1024,
+          maxBodyLength: 5 * 1024 * 1024,
+          auth: {
+            username: basicauth,
+            password: process.env.ETIMEOFFICE_LASTPUNCH_PASSWORD,
+          },
+        }
+      );
+    } catch (error) {
+      return next(controlledUpstreamError(error));
+    }
+    const apidata = response.data && response.data.PunchData;
+    if (!Array.isArray(apidata)) {
+      const error = new Error('Invalid biometric service response');
+      error.statusCode = 502;
+      throw error;
+    }
 
     if (apidata.length == 0) {
       return res.status(200).json({
@@ -379,54 +457,31 @@ exports.AaryavartData = async (req, res, next) => {
       });
     }
 
+    const companyCodes = await getCompanyBiometricCodes(
+      req.userDetails.companyMasterId
+    );
+    const punches = apidata
+      .map(normalizeAaryavartPunch)
+      .filter((punch) => companyCodes.has(punch.employeeCode));
     const AaryavartConfig = getbioMetricsConfig(false);
-    for (var i = 0; i < apidata.length; i++) {
-      if (apidata[i].PunchDate) {
-        // Input date string
-        const dateString = apidata[i].PunchDate;
-
-        // Split the date and time parts
-        const [datePart, timePart] = dateString.split(' ');
-
-        // Split the date part into day, month, and year
-        const [day, month, year] = datePart.split('/');
-
-        // Split the time part into hours, minutes, and seconds
-        const [hours, minutes, seconds] = timePart.split(':');
-
-        // Create the ISO 8601 formatted date string
-        const isoFormattedDate = `${year}-${month}-${day}T${hours}:${minutes}:${seconds}`;
-
-        let finalDateTime = isoFormattedDate;
-        let convertedDate = finalDateTime.slice(0, 10);
-        let convertedTime = hours + ':' + minutes;
-
-        let queryString =
-          "select * from AaryavartPunchLog where logdatetime='" +
-          finalDateTime +
-          "' and EmployeeCode='" +
-          apidata[i].Empcode +
-          "'";
-        let pool = await sql.connect(AaryavartConfig);
-        let result = await pool.request().query(queryString);
-
-        if (result.length == 0) {
-          let insertqueryString =
-            "INSERT INTO [dbo].[AaryavartPunchLog] ([EmployeeCode], [logdate], [logtime], [logdatetime], [Serialnumber], [InOut], [DataUploaded]) VALUES ('" +
-            apidata[i].Empcode +
-            "', '" +
-            convertedDate +
-            "', '" +
-            convertedTime +
-            "', '" +
-            finalDateTime +
-            "', 'aaryavart1', '', 0);";
-          console.log(insertqueryString, 'query');
-          let pool1 = await sql.connect(AaryavartConfig);
-          let insertresult = await pool1.request().query(insertqueryString);
-        }
+    await runMssqlTransaction(sql, AaryavartConfig, async (transaction) => {
+      for (let index = 0; index < punches.length; index += 1) {
+        const punch = punches[index];
+        await insertMssqlPunchOnce(
+          transaction,
+          sql,
+          'AaryavartPunchLog',
+          {
+            employeeCode: punch.employeeCode,
+            logdate: punch.date,
+            logtime: punch.time.slice(0, 5),
+            logdatetime: punch.dateTime,
+          },
+          'aaryavart1',
+          ''
+        );
       }
-    }
+    });
 
     return res.status(200).json({
       status: 200,
@@ -435,17 +490,16 @@ exports.AaryavartData = async (req, res, next) => {
       data: apidata.length,
     });
   } catch (err) {
-    // if (!err.statusCode) {
-    //   res.status(200).json({ status: 401, message: err.message, data: {} });
-    // }
-    next(err);
+    if (err && (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT')) {
+      return next(controlledUpstreamError(err));
+    }
+    return next(err);
   }
 };
 
 exports.pendingbiometricsync = async (req, res, next) => {
   try {
     const {
-      companyMasterID,
       serialNo,
       fromDate,
       toDate,
@@ -455,17 +509,14 @@ exports.pendingbiometricsync = async (req, res, next) => {
       exportData,
       exportFileType,
     } = req.body;
-    const offset = (page - 1) * limit;
-
-    let get_one_data = await biometricIntegration.findOne({
-      where: {
-        companyMasterID: companyMasterID,
-        status: {
-          [Sequelize.Op.in]: [0, 1],
-        },
-      },
-      raw: true,
-    });
+    const pageNumber = Number.isInteger(Number(page)) ? Math.max(Number(page), 1) : 1;
+    const limitNumber = Number.isInteger(Number(limit))
+      ? Math.min(Math.max(Number(limit), 1), 1000)
+      : 50;
+    const offset = (pageNumber - 1) * limitNumber;
+    const { integration: get_one_data, companyId } =
+      await getAuthorizedBiometricIntegration(req, biometricIntegration, req.body);
+    validateSerialAgainstIntegration(get_one_data, serialNo);
 
     if (
       !get_one_data ||
@@ -534,37 +585,31 @@ exports.pendingbiometricsync = async (req, res, next) => {
               false,
               get_one_data.database[index]
             );
+            const tableName = validateSqlIdentifier(
+              get_one_data.table[index],
+              'biometric table name'
+            );
+            const pendingFilter =
+              status == 'pending'
+                ? ' AND isnull(datauploaded,0)=0'
+                : '';
+            const queryString =
+              `SELECT * FROM [${tableName}] ` +
+              `WHERE Serialnumber = @serialNo${pendingFilter} ` +
+              `AND logdate BETWEEN @fromDate AND @toDate ORDER BY logdate DESC`;
 
-            let queryString = '';
-
-            if (status == 'pending') {
-              queryString =
-                `select * from ` +
-                get_one_data.table[index] +
-                ` where isnull(datauploaded,0)=0 and Serialnumber in('` +
-                get_one_data.biometricSerialNo[index] +
-                `') AND logdate BETWEEN '` +
-                fromDate +
-                `' AND '` +
-                toDate +
-                `' order by logdate DESC`;
-            } else {
-              queryString =
-                `select * from ` +
-                get_one_data.table[index] +
-                ` where Serialnumber in('` +
-                get_one_data.biometricSerialNo[index] +
-                `') AND logdate BETWEEN '` +
-                fromDate +
-                `' AND '` +
-                toDate +
-                `' order by logdate DESC`;
+            const pool = await sql.connect(sqlConfig1);
+            try {
+              result = await pool
+                .request()
+                .input('serialNo', sql.VarChar(50), get_one_data.biometricSerialNo[index])
+                .input('fromDate', sql.VarChar(10), fromDate)
+                .input('toDate', sql.VarChar(10), toDate)
+                .query(queryString);
+              result = result.recordsets[0] || [];
+            } finally {
+              await pool.close();
             }
-
-            let pool = await sql.connect(sqlConfig1);
-            result = await pool.request().query(queryString);
-
-            result = result.recordsets[0] || [];
           }
         }
 
@@ -609,7 +654,7 @@ exports.pendingbiometricsync = async (req, res, next) => {
                 },
               },
               raw: true,
-              limit: limit,
+              limit: limitNumber,
               offset: offset,
             });
 
@@ -636,75 +681,45 @@ exports.pendingbiometricsync = async (req, res, next) => {
               false,
               get_one_data.database[index]
             );
+            const tableName = validateSqlIdentifier(
+              get_one_data.table[index],
+              'biometric table name'
+            );
+            const pendingFilter =
+              status == 'pending'
+                ? ' AND isnull(datauploaded,0)=0'
+                : '';
+            const queryString =
+              `SELECT * FROM [${tableName}] ` +
+              `WHERE Serialnumber = @serialNo${pendingFilter} ` +
+              `AND logdate BETWEEN @fromDate AND @toDate ` +
+              `ORDER BY logdatetime DESC OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY`;
+            const countString =
+              `SELECT COUNT(*) AS recordCount FROM [${tableName}] ` +
+              `WHERE Serialnumber = @serialNo${pendingFilter} ` +
+              `AND logdate BETWEEN @fromDate AND @toDate`;
 
-            let queryString = '',
-              queryStringtotalcount = '';
-
-            if (status == 'pending') {
-              queryString =
-                `select * from ` +
-                get_one_data.table[index] +
-                ` where isnull(datauploaded,0)=0 and Serialnumber in('` +
-                get_one_data.biometricSerialNo[index] +
-                `') AND logdate BETWEEN '` +
-                fromDate +
-                `' AND '` +
-                toDate +
-                `' order by logdatetime DESC OFFSET ` +
-                offset +
-                ` ROWS
-              FETCH NEXT ` +
-                limit +
-                ` ROWS ONLY`;
-
-              queryStringtotalcount =
-                `select COUNT(*) AS recordCount from ` +
-                get_one_data.table[index] +
-                ` where isnull(datauploaded,0)=0 and Serialnumber in('` +
-                get_one_data.biometricSerialNo[index] +
-                `') AND logdate BETWEEN '` +
-                fromDate +
-                `' AND '` +
-                toDate +
-                `'`;
-            } else {
-              queryString =
-                `select * from ` +
-                get_one_data.table[index] +
-                ` where Serialnumber in('` +
-                get_one_data.biometricSerialNo[index] +
-                `') AND logdate BETWEEN '` +
-                fromDate +
-                `' AND '` +
-                toDate +
-                `' order by logdatetime DESC OFFSET ` +
-                offset +
-                ` ROWS
-              FETCH NEXT ` +
-                limit +
-                ` ROWS ONLY`;
-
-              queryStringtotalcount =
-                `select COUNT(*) AS recordCount from ` +
-                get_one_data.table[index] +
-                ` where Serialnumber in('` +
-                get_one_data.biometricSerialNo[index] +
-                `') AND logdate BETWEEN '` +
-                fromDate +
-                `' AND '` +
-                toDate +
-                `'`;
+            const pool = await sql.connect(sqlConfig1);
+            try {
+              result = await pool
+                .request()
+                .input('serialNo', sql.VarChar(50), get_one_data.biometricSerialNo[index])
+                .input('fromDate', sql.VarChar(10), fromDate)
+                .input('toDate', sql.VarChar(10), toDate)
+                .input('offset', sql.Int, offset)
+                .input('limit', sql.Int, limitNumber)
+                .query(queryString);
+              totalcount = await pool
+                .request()
+                .input('serialNo', sql.VarChar(50), get_one_data.biometricSerialNo[index])
+                .input('fromDate', sql.VarChar(10), fromDate)
+                .input('toDate', sql.VarChar(10), toDate)
+                .query(countString);
+              result = result.recordsets[0];
+              totalcount = totalcount.recordsets[0];
+            } finally {
+              await pool.close();
             }
-
-            let pool = await sql.connect(sqlConfig1);
-            result = await pool.request().query(queryString);
-
-            let pool1 = await sql.connect(sqlConfig1);
-            totalcount = await pool1.request().query(queryStringtotalcount);
-
-            result = result.recordsets[0];
-
-            totalcount = totalcount.recordsets[0];
           }
         }
 
@@ -723,9 +738,13 @@ exports.pendingbiometricsync = async (req, res, next) => {
 
 exports.biometricsync = async (req, res, next) => {
   try {
+    const { integration: get_one_data, companyId } =
+      await getAuthorizedBiometricIntegration(req, biometricIntegration, req.body);
+    validateSerialAgainstIntegration(get_one_data, req.body.serialNo);
+    const audit = trustedAuditIdentity(req);
     const execution_status = await ExecutionStatus.findOne({
       where: {
-        companyMasterID: req.body.companyMasterID,
+        companyMasterID: companyId,
       },
       raw: true,
     });
@@ -771,55 +790,55 @@ exports.biometricsync = async (req, res, next) => {
         });
       }
     } else {
-      const get_one_data = await biometricIntegration.findOne({
-        where: {
-          companyMasterID: req.body.companyMasterID,
-          status: {
-            [Sequelize.Op.in]: [0, 1],
-          },
-        },
-        raw: true,
-      });
-
-      if (!get_one_data) {
-        return res.status(200).json({
-          status: 200,
-          message: 'Biometric integration not found',
-          count: 0,
-          data: [],
-        });
-      }
-
       let result = [];
       await ExecutionStatus.create({
-        userMasterID: req.body.createBy,
-        companyMasterID: req.body.companyMasterID,
+        userMasterID: audit.userMasterId,
+        companyMasterID: companyId,
         status: 1,
-        createBy: req.body.createBy,
-        createByIp: req.body.createByIp,
+        createBy: audit.userMasterId,
+        createByIp: audit.createByIp,
       });
 
       // let result = []
-      for (var j = 0; j < get_one_data.biometricSerialNo.length; j++) {
+      const selectedSerialIndexes = req.body.serialNo
+        ? get_one_data.biometricSerialNo
+            .map((serial, index) => ({ serial: String(serial).trim(), index }))
+            .filter(
+              (entry) =>
+                entry.serial == String(req.body.serialNo).trim()
+            )
+            .map((entry) => entry.index)
+        : get_one_data.biometricSerialNo.map((serial, index) => index);
+
+      for (var jIndex = 0; jIndex < selectedSerialIndexes.length; jIndex++) {
+        const j = selectedSerialIndexes[jIndex];
         let sqlConfig1;
         if (
           get_one_data.integrationType &&
           get_one_data.integrationType[j] == 'parallelDatabase'
         ) {
           sqlConfig1 = getbioMetricsConfig(false, get_one_data.database[j]);
-
-          let queryString = '';
-          queryString =
-            `select * from ` +
-            get_one_data.table[j] +
-            ` where isnull(datauploaded,0)=0 and Serialnumber in('` +
-            get_one_data.biometricSerialNo[j] +
-            `') order by logdate`;
-
-          console.log(queryString);
-          let pool = await sql.connect(sqlConfig1);
-          result = await pool.request().query(queryString);
-          result = result.recordset;
+          const tableName = validateSqlIdentifier(
+            get_one_data.table[j],
+            'biometric table name'
+          );
+          const queryString =
+            `SELECT * FROM [${tableName}] ` +
+            `WHERE isnull(datauploaded,0)=0 AND Serialnumber=@serialNo ORDER BY logdate`;
+          const pool = await sql.connect(sqlConfig1);
+          try {
+            result = await pool
+              .request()
+              .input(
+                'serialNo',
+                sql.VarChar(50),
+                get_one_data.biometricSerialNo[j]
+              )
+              .query(queryString);
+            result = result.recordset;
+          } finally {
+            await pool.close();
+          }
         } else if (
           get_one_data.integrationType &&
           (get_one_data.integrationType[j] == 'AIFaceAttendance' ||
@@ -832,7 +851,7 @@ exports.biometricsync = async (req, res, next) => {
         } else {
           await ExecutionStatus.destroy({
             where: {
-              companyMasterID: req.body.companyMasterID,
+              companyMasterID: companyId,
             },
           });
 
@@ -848,7 +867,7 @@ exports.biometricsync = async (req, res, next) => {
           const joiningdata = await EmployeeJoiningDetails.findOne({
             where: {
               biometricCode: result[i].EmployeeCode,
-              '$userMaster.companyMasterId$': req.body.companyMasterID,
+              '$userMaster.companyMasterId$': companyId,
               leavingDate: {
                 [Sequelize.Op.eq]: null,
               },
@@ -935,11 +954,11 @@ exports.biometricsync = async (req, res, next) => {
                   longitude: '',
                   latitude: '',
                   address: '',
-                  createBy: req.body.createBy,
-                  createByIp: req.body.createByIp,
+                  createBy: audit.userMasterId,
+                  createByIp: audit.createByIp,
                 });
 
-                if (+req.body.companyMasterID == 418)
+                if (companyId == 418)
                   await addCanteenLogPenalty(log);
               } else {
                 await AttendanceLogs.create({
@@ -954,8 +973,8 @@ exports.biometricsync = async (req, res, next) => {
                   longitude: '',
                   latitude: '',
                   address: '',
-                  createBy: req.body.createBy,
-                  createByIp: req.body.createByIp,
+                  createBy: audit.userMasterId,
+                  createByIp: audit.createByIp,
                 });
               }
 
@@ -963,16 +982,30 @@ exports.biometricsync = async (req, res, next) => {
                 get_one_data.integrationType &&
                 get_one_data.integrationType[j] == 'parallelDatabase'
               ) {
+                const tableName = validateSqlIdentifier(
+                  get_one_data.table[j],
+                  'biometric table name'
+                );
+                const imageUpdate =
+                  get_one_data.table[j].trim() == 'AIFaceAttendance'
+                    ? ', Image64=NULL'
+                    : '';
                 const queryString =
-                  'update ' +
-                  get_one_data.table[j] +
-                  ' set datauploaded=1' +
-                  IMG +
-                  ' where Biomatriclogid = ' +
-                  result[i].Biomatriclogid;
-
-                let pool = await sql.connect(sqlConfig1);
-                await pool.request().query(queryString);
+                  `UPDATE [${tableName}] SET datauploaded=1${imageUpdate} ` +
+                  `WHERE Biomatriclogid=@biometricLogId`;
+                const pool = await sql.connect(sqlConfig1);
+                try {
+                  await pool
+                    .request()
+                    .input(
+                      'biometricLogId',
+                      sql.BigInt,
+                      result[i].Biomatriclogid
+                    )
+                    .query(queryString);
+                } finally {
+                  await pool.close();
+                }
               } else if (
                 get_one_data.integrationType &&
                 (get_one_data.integrationType[j] == 'AIFaceAttendance' ||
@@ -989,7 +1022,7 @@ exports.biometricsync = async (req, res, next) => {
 
       await ExecutionStatus.destroy({
         where: {
-          companyMasterID: req.body.companyMasterID,
+          companyMasterID: companyId,
         },
       });
 
@@ -1001,9 +1034,15 @@ exports.biometricsync = async (req, res, next) => {
       });
     }
   } catch (err) {
-    await ExecutionStatus.destroy({
-      where: { companyMasterID: req.body.companyMasterID },
-    });
+    const authenticatedCompanyId =
+      req && req.userDetails
+        ? Number(req.userDetails.companyMasterId)
+        : null;
+    if (authenticatedCompanyId) {
+      await ExecutionStatus.destroy({
+        where: { companyMasterID: authenticatedCompanyId },
+      });
+    }
     next(err);
   }
 };
@@ -1011,6 +1050,18 @@ exports.biometricsync = async (req, res, next) => {
 exports.biometricvalidator = async (req, res, next) => {
   try {
     const { companyMasterID } = req.body;
+    if (!companyMasterID) {
+      return res.status(400).json({ message: 'Company is required.' });
+    }
+
+    const tenantAccess = getBiometricTenantAccess(
+      req.userDetails,
+      companyMasterID
+    );
+    if (!tenantAccess) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
     const execution_status = await ExecutionStatus.findOne({
       where: { companyMasterID: companyMasterID },
       raw: true,
@@ -1063,11 +1114,11 @@ exports.biometricvalidator = async (req, res, next) => {
 
       if (company_Shift) {
         await ExecutionStatus.create({
-          userMasterID: req.body.createBy,
+          userMasterID: req.userDetails.userMasterId,
           companyMasterID: companyMasterID,
           status: 2,
-          createBy: req.body.createBy,
-          createByIp: req.body.createByIp,
+          createBy: req.userDetails.userMasterId,
+          createByIp: req.userDetails.userIpAddress,
         });
 
         const attendanceLog = await AttendanceLogs.findAll({
@@ -1077,12 +1128,7 @@ exports.biometricvalidator = async (req, res, next) => {
             AttendanceTransID: attendaceTransType.biometricNotValidated,
           },
           order: [['logDateTime', 'ASC']],
-          include: [
-            {
-              model: userMaster,
-              as: 'userMaster',
-            },
-          ],
+          include: [getBiometricUserInclude(tenantAccess, companyMasterID)],
         });
 
         const Biometric_Integration = await biometricIntegration.findOne({
@@ -2892,14 +2938,31 @@ const options = {
 
 exports.biometricTestingAPI = async (req, res, next) => {
   try {
+    if (!isBiometricTestingEnabled()) {
+      return res.status(404).json({ message: 'Not found' });
+    }
+    requireBiometricAdmin(req);
+    const companyMasterId = authenticatedCompanyId(req);
     const attendance = await attendanceTransaction.findAll({
       where: { AttendanceTransID: 3113312 },
+      include: [
+        {
+          model: UserMaster,
+          as: 'userMaster',
+          attributes: [],
+          required: true,
+          where: { companyMasterId },
+        },
+      ],
       raw: true,
     });
 
     for (var item of attendance) {
       const allLogs = await AttendanceLogs.findAll({
-        where: { AttendanceTransID: item.AttendanceTransID },
+        where: {
+          AttendanceTransID: item.AttendanceTransID,
+          userMasterID: item.userMasterID,
+        },
         raw: true,
       });
     }
@@ -3203,9 +3266,42 @@ async function heerabiometricValidate(companyMasterID, createBy, createByIp) {
 
 exports.heeraGroupBiometric = async (req, res, next) => {
   const id = 364,
-    createBy = 74671,
-    createByIp = '113.193.179.19';
+    createBy = req.userDetails.userMasterId,
+    createByIp = req.userDetails.userIpAddress;
   try {
+    if (![2, 3, 4].includes(Number(req.userDetails.admin))) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
+    const accessibleCompanies =
+      req.userDetails.accessibleCompanies || [req.userDetails.companyMasterId];
+    if (!accessibleCompanies.map(Number).includes(id)) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
+    const baseUrl = process.env.HEERA_BIOMETRIC_BASE_URL;
+    const userName = process.env.HEERA_BIOMETRIC_USERNAME;
+    const userPassword = process.env.HEERA_BIOMETRIC_PASSWORD;
+    if (!baseUrl || !userName || !userPassword) {
+      return next(new Error('Heera biometric integration is not configured.'));
+    }
+
+    let biometricBaseUrl;
+    try {
+      biometricBaseUrl = new URL(baseUrl);
+    } catch (err) {
+      return next(new Error('Heera biometric base URL is invalid.'));
+    }
+    if (
+      biometricBaseUrl.protocol !== 'https:' ||
+      biometricBaseUrl.username ||
+      biometricBaseUrl.password
+    ) {
+      return next(new Error('Heera biometric base URL must use HTTPS.'));
+    }
+    const biometricEndpoint = (path) =>
+      new URL(path, biometricBaseUrl).toString();
+
     const execution_status = await ExecutionStatus.findOne({
       where: { companyMasterID: id },
       raw: true,
@@ -3225,17 +3321,18 @@ exports.heeraGroupBiometric = async (req, res, next) => {
       createByIp: createByIp,
     });
 
-    const serverIPPort = '103.39.236.83:9494',
-      userName = 'admin',
-      userPassword = 'admin',
-      IsTransfer = 'false';
+    const IsTransfer = 'false';
 
     //To get the token
-    const token = await axios.post('http://' + serverIPPort + '/gettoken', {
+    const token = await axios.post(biometricEndpoint('/gettoken'), {
       Username: userName,
       UserPassword: userPassword,
+    }, {
+      timeout: getUpstreamTimeoutMs(),
+      maxRedirects: 0,
+      maxContentLength: 5 * 1024 * 1024,
+      maxBodyLength: 5 * 1024 * 1024,
     });
-    console.log(token, '---');
     //If token not found
     if (!token || !token.data || !token.data.token) {
       await ExecutionStatus.destroy({ where: { companyMasterID: id } });
@@ -3248,7 +3345,7 @@ exports.heeraGroupBiometric = async (req, res, next) => {
 
     //To get the attendance Data
     const attendanceData = await axios.post(
-      'http://' + serverIPPort + '/GetBMAttendanceList',
+      biometricEndpoint('/GetBMAttendanceList'),
       {
         IsTransfer: IsTransfer,
       },
@@ -3257,6 +3354,10 @@ exports.heeraGroupBiometric = async (req, res, next) => {
           Authorization: `Bearer ${token.data.token}`,
           'Content-Type': 'application/json',
         },
+        timeout: getUpstreamTimeoutMs(),
+        maxRedirects: 0,
+        maxContentLength: 5 * 1024 * 1024,
+        maxBodyLength: 5 * 1024 * 1024,
       }
     );
 
@@ -3293,10 +3394,16 @@ exports.heeraGroupBiometric = async (req, res, next) => {
 
       // //To get the token for update
       const tokenForUpdate = await axios.post(
-        'http://' + serverIPPort + '/gettoken',
+        biometricEndpoint('/gettoken'),
         {
           Username: userName,
           UserPassword: userPassword,
+        },
+        {
+          timeout: getUpstreamTimeoutMs(),
+          maxRedirects: 0,
+          maxContentLength: 5 * 1024 * 1024,
+          maxBodyLength: 5 * 1024 * 1024,
         }
       );
 
@@ -3316,7 +3423,7 @@ exports.heeraGroupBiometric = async (req, res, next) => {
 
       //To update attendance Data
       const updateLogs = await axios.post(
-        'http://' + serverIPPort + '/UpdateBMAttendance',
+        biometricEndpoint('/UpdateBMAttendance'),
         {
           RecordId: allIDs,
           Status: 'T',
@@ -3326,6 +3433,10 @@ exports.heeraGroupBiometric = async (req, res, next) => {
             Authorization: `Bearer ${tokenForUpdate.data.token}`,
             'Content-Type': 'application/json',
           },
+          timeout: getUpstreamTimeoutMs(),
+          maxRedirects: 0,
+          maxContentLength: 5 * 1024 * 1024,
+          maxBodyLength: 5 * 1024 * 1024,
         }
       );
 
@@ -3347,7 +3458,32 @@ exports.heeraGroupBiometric = async (req, res, next) => {
 
 exports.addManualLog = async (req, res, next) => {
   try {
-    const { userMasterID, dateTime, date, createBy, createByIp } = req.body;
+    const { userMasterID, dateTime, date } = req.body;
+    const tenantAccess = getBiometricTenantAccess(req.userDetails);
+    if (!tenantAccess) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const userWhere = { userMasterID, status: 1 };
+    const userInclude = [];
+    if (!tenantAccess.isPlatformSuperAdmin) {
+      userWhere.companyMasterId = tenantAccess.accessibleCompanies;
+    }
+    if (tenantAccess.isBranchScoped) {
+      userInclude.push(
+        accessibleUsers({
+          accessibleBranches: tenantAccess.accessibleBranches,
+        }).include
+      );
+    }
+    const user = await userMaster.findOne({
+      where: userWhere,
+      include: userInclude,
+    });
+    if (!user) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    req.body.createBy = req.userDetails.userMasterId;
+    req.body.createByIp = req.userDetails.userIpAddress;
 
     const startDate = new Date(date);
     const endDate = new Date(startDate);
@@ -3364,7 +3500,7 @@ exports.addManualLog = async (req, res, next) => {
         .json({ status: 401, message: 'Please enter a valid Log Datetime' });
 
     const Log = await AttendanceLogs.create({
-      userMasterID: userMasterID,
+      userMasterID: user.userMasterID,
       AttendanceTransID: attendaceTransType.biometricNotValidated,
       logDateTime: dateTime,
       direction: '',
@@ -3373,13 +3509,13 @@ exports.addManualLog = async (req, res, next) => {
       longitude: '',
       latitude: '',
       address: '',
-      createBy: createBy,
-      createByIp: createByIp,
+      createBy: req.userDetails.userMasterId,
+      createByIp: req.userDetails.userIpAddress,
     });
 
     const attendance = await attendanceTransaction.findOne({
       raw: true,
-      where: { userMasterID: userMasterID, AttendanceDate: date },
+      where: { userMasterID: user.userMasterID, AttendanceDate: date },
     });
 
     if (!attendance) {
@@ -3387,7 +3523,7 @@ exports.addManualLog = async (req, res, next) => {
     } else {
       await updateLogtoNC(Log.attendanceLogID);
       const userAttendacePolicy = await employeeAttendancePolicy(
-        userMasterID,
+        user.userMasterID,
         date
       );
       let policyType = 'Multiple';
@@ -3411,7 +3547,7 @@ exports.addManualLog = async (req, res, next) => {
         // Insert the log at the correct chronological position.
         allLogs.splice(insertIndex, 0, Log);
       }
-      await destroyAttendance(userMasterID, date);
+      await destroyAttendance(user.userMasterID, date);
 
       if (policyType == 'Single') {
         if (allLogs.length > 0) await createNewIn(allLogs[0], date, req);
@@ -3497,8 +3633,11 @@ const ShiftRoster = require('../models/shiftRoster');
 
 exports.asopalavCommissionAPI = async (req, res, next) => {
   try {
-    //Static Body for the API with Custom Dates
-    const AllBranchCodes = [
+    if (Number(req.userDetails.companyMasterId) !== 277) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
+    const branchCodes = [
       '0010', //Satellite
       '0011', //ASHRAMROAD
       '0016', //RATANPOLE
@@ -3523,162 +3662,177 @@ exports.asopalavCommissionAPI = async (req, res, next) => {
       },
     ];
 
-    // To get the Dates
-    var date = asiaKolkataDateTime(new Date()).slice(0, 10);
+    let date = asiaKolkataDateTime(new Date()).slice(0, 10);
     const prevDate = new Date(
       new Date(date).setDate(new Date(date).getDate() - 1)
     )
       .toISOString()
       .slice(0, 10);
 
-    if (+new Date().getDate() == 1) {
+    if (new Date().getDate() === 1) {
       date = new Date(new Date().setDate(new Date().getDate() - 1));
       date = new Date(date).toISOString().slice(0, 10);
     }
 
-    var formattedDates = formatDates(date);
+    const formattedDates = formatDates(date);
     body[0].REQUEST_DATA[0].FROM_DT = formattedDates[0];
     body[0].REQUEST_DATA[0].TO_DT = formattedDates[1];
 
-    //API URL
-    const APIURL = process.env.FAS_API_URL;
+    const commissionItems = [];
+    for (let branchIndex = 0; branchIndex < branchCodes.length; branchIndex += 1) {
+      body[0].REQUEST_DATA[0].BRANCH_CD = branchCodes[branchIndex];
+      let response;
+      try {
+        response = await axios.post(process.env.FAS_API_URL, body, {
+          timeout: getUpstreamTimeoutMs(),
+          maxContentLength: 5 * 1024 * 1024,
+          maxRedirects: 0,
+        });
+      } catch (error) {
+        throw controlledUpstreamError(error);
+      }
+      if (!Array.isArray(response.data)) {
+        const error = new Error('Invalid commission service response');
+        error.statusCode = 502;
+        throw error;
+      }
 
-    for (var code of AllBranchCodes) {
-      body[0].REQUEST_DATA[0].BRANCH_CD = code;
-      // console.log(body[0].REQUEST_DATA[0], 'body', code);
-      //To get the commission Data
-      const allCMs = await axios.post(APIURL, body);
+      if (response.data.length > 0) {
+        const responseItems = response.data[0] && response.data[0].RESPONSE_DATA;
+        if (!Array.isArray(responseItems)) {
+          const error = new Error('Invalid commission service response');
+          error.statusCode = 502;
+          throw error;
+        }
+        commissionItems.push(...responseItems.map(normalizeCommissionItem));
+      }
+    }
 
-      if (
-        allCMs.data &&
-        allCMs.data.length != 0 &&
-        allCMs.data[0].RESPONSE_DATA &&
-        allCMs.data[0].RESPONSE_DATA.length != 0
+    const yearMonth = Number(date.slice(0, 4) + date.slice(5, 7));
+    await sequelize.transaction(async (transaction) => {
+      for (
+        let itemIndex = 0;
+        itemIndex < commissionItems.length;
+        itemIndex += 1
       ) {
-        // console.log(allCMs.data[0].RESPONSE_DATA[0], '--');
-        const YYYYMM = date.slice(0, 4) + date.slice(5, 7);
-
-        // console.log(
-        //   YYYYMM,
-        //   'YYYYMM',
-        //   allCMs.data[0].RESPONSE_DATA[0],
-        //   '11'
-        // );
-
-        for (var item of allCMs.data[0].RESPONSE_DATA) {
-          const findEmp = await SN_Code.findAll({
-            where: {
-              status: 1,
-              [Sequelize.Op.and]: [
-                { sn_code: item.SR_CODE.toString().trim() },
-                { sn_code: { [Sequelize.Op.notIn]: ['V100'] } },
-              ],
-            },
-            include: [
-              {
-                model: UserMaster,
-                attributes: ['companyMasterId'],
-                where: { companyMasterId: 277 },
-              },
+        const item = commissionItems[itemIndex];
+        const employees = await SN_Code.findAll({
+          where: {
+            status: 1,
+            [Sequelize.Op.and]: [
+              { sn_code: item.SR_CODE },
+              { sn_code: { [Sequelize.Op.notIn]: ['V100'] } },
             ],
-          });
+          },
+          include: [
+            {
+              model: UserMaster,
+              attributes: ['companyMasterId'],
+              where: { companyMasterId: 277, status: 1 },
+            },
+          ],
+          transaction,
+        });
 
-          if (findEmp.length == 1) {
-            // console.log(findEmp[0].userMasterID, 'USER');
-            if (item.HS_PERC1) {
-              const findIncentive = await Employeeincentive.findOne({
+        if (employees.length === 1) {
+          const userMasterID = employees[0].userMasterID;
+          const incentives = [
+            {
+              amount: item.HS_PERC1,
+              description: `Amount: ${item.HS_AMOUNT}`,
+              incentiveTypeID: 191,
+            },
+            {
+              amount: item.GL_PERC1,
+              description: `Quantity: ${item.QTY}, Amount: ${item.GL_AMOUNT}`,
+              incentiveTypeID: 192,
+            },
+          ];
+
+          for (
+            let incentiveIndex = 0;
+            incentiveIndex < incentives.length;
+            incentiveIndex += 1
+          ) {
+            const incentive = incentives[incentiveIndex];
+            if (incentive.amount) {
+              const existing = await Employeeincentive.findOne({
                 where: {
-                  userMasterID: findEmp[0].userMasterID,
-                  IncentivetypeID: 191,
-                  yearmonth: +YYYYMM,
+                  userMasterID,
+                  IncentivetypeID: incentive.incentiveTypeID,
+                  yearmonth: yearMonth,
                   status: 1,
                 },
                 raw: true,
+                transaction,
               });
-              let description = 'Amount: ' + item.HS_AMOUNT;
-              if (findIncentive) {
-                await Employeeincentive.update(
-                  {
-                    amount: +item.HS_PERC1,
-                    description: description,
-                    incentiveDate: prevDate,
-                  },
-                  {
-                    where: {
-                      employeeincentiveID: findIncentive.employeeincentiveID,
-                    },
-                  }
-                );
-              } else {
-                await Employeeincentive.create({
-                  userMasterID: findEmp[0].userMasterID,
-                  amount: +item.HS_PERC1,
-                  yearmonth: +YYYYMM,
-                  description: description,
-                  IncentivetypeID: 191,
-                  createBy: findEmp[0].userMasterID,
-                  incentiveDate: prevDate,
-                });
-              }
-            }
+              const values = {
+                amount: incentive.amount,
+                description: incentive.description,
+                incentiveDate: prevDate,
+              };
 
-            if (item.GL_PERC1) {
-              const findIncentive = await Employeeincentive.findOne({
-                where: {
-                  userMasterID: findEmp[0].userMasterID,
-                  IncentivetypeID: 192,
-                  yearmonth: +YYYYMM,
-                  status: 1,
-                },
-                raw: true,
-              });
-              let description =
-                'Quantity: ' + item.QTY + ', Amount: ' + item.GL_AMOUNT;
-
-              if (findIncentive) {
-                await Employeeincentive.update(
-                  {
-                    amount: +item.GL_PERC1,
-                    description: description,
-                    incentiveDate: prevDate,
+              if (existing) {
+                await Employeeincentive.update(values, {
+                  where: {
+                    employeeincentiveID: existing.employeeincentiveID,
+                    userMasterID,
+                    IncentivetypeID: incentive.incentiveTypeID,
+                    yearmonth: yearMonth,
+                    status: 1,
                   },
-                  {
-                    where: {
-                      employeeincentiveID: findIncentive.employeeincentiveID,
-                    },
-                  }
-                );
-              } else {
-                await Employeeincentive.create({
-                  userMasterID: findEmp[0].userMasterID,
-                  amount: +item.GL_PERC1,
-                  yearmonth: +YYYYMM,
-                  description: description,
-                  IncentivetypeID: 192,
-                  createBy: findEmp[0].userMasterID,
-                  incentiveDate: prevDate,
+                  transaction,
                 });
+              } else {
+                await Employeeincentive.create(
+                  {
+                    ...values,
+                    userMasterID,
+                    yearmonth: yearMonth,
+                    IncentivetypeID: incentive.incentiveTypeID,
+                    createBy: userMasterID,
+                  },
+                  { transaction }
+                );
               }
             }
           }
         }
       }
-    }
+    });
 
     return res.status(200).json({
       status: 200,
       message: 'commission Synced successfully',
-      // body: body,
-      // data: allCMs.data[0],
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 };
 
 exports.generateDemoExcel = async (req, res, next) => {
   try {
     const { limit, page, companyMasterID, dateTimeType } = await req.body;
+    if (
+      !Number.isInteger(Number(companyMasterID)) ||
+      Number(companyMasterID) <= 0
+    ) {
+      return res.status(400).json({
+        status: 400,
+        message: 'Valid companyMasterID is required.',
+      });
+    }
+    const accessibleCompanies =
+      req.userDetails.accessibleCompanies || [req.userDetails.companyMasterId];
+    if (!accessibleCompanies.map(Number).includes(Number(companyMasterID))) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const isBranchScoped =
+      req.userDetails.role.roleType === roleType.BRANCH_WISE;
+    const accessibleBranches = req.userDetails.accessibleBranches || [];
+    if (isBranchScoped && accessibleBranches.length === 0) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
     const condition = {};
     const paginationQuery = {};
     if (page && limit) {
@@ -3709,6 +3863,7 @@ exports.generateDemoExcel = async (req, res, next) => {
           model: EmployeeBranch,
           where: {
             status: 1,
+            ...(isBranchScoped ? { branchID: accessibleBranches } : {}),
             applicableDate: {
               [Sequelize.Op.lte]: new Date(currentdate),
             },
@@ -3721,7 +3876,7 @@ exports.generateDemoExcel = async (req, res, next) => {
               { endDate: { [Sequelize.Op.eq]: null } },
             ],
           },
-          required: false,
+          required: isBranchScoped,
           attributes: ['branchID'],
           include: [
             {
@@ -3906,6 +4061,26 @@ exports.validateUploadExcel = async (req, res, next) => {
       .send({ status: 400, message: 'Please upload an excel file!' });
   }
   const { companyMasterID, dateTimeType } = req.body;
+  if (
+    !Number.isInteger(Number(companyMasterID)) ||
+    Number(companyMasterID) <= 0
+  ) {
+    return res.status(400).json({
+      status: 400,
+      message: 'Valid companyMasterID is required.',
+    });
+  }
+  const accessibleCompanies =
+    req.userDetails.accessibleCompanies || [req.userDetails.companyMasterId];
+  if (!accessibleCompanies.map(Number).includes(Number(companyMasterID))) {
+    return res.status(403).json({ msg: 'Authorization Denied!' });
+  }
+  const isBranchScoped =
+    req.userDetails.role.roleType === roleType.BRANCH_WISE;
+  const accessibleBranches = req.userDetails.accessibleBranches || [];
+  if (isBranchScoped && accessibleBranches.length === 0) {
+    return res.status(403).json({ msg: 'Authorization Denied!' });
+  }
   const filePath = path.join(__dirname, `../uploads/${req.file.filename}`);
 
   try {
@@ -3942,6 +4117,7 @@ exports.validateUploadExcel = async (req, res, next) => {
           model: EmployeeBranch,
           where: {
             status: 1,
+            ...(isBranchScoped ? { branchID: accessibleBranches } : {}),
             applicableDate: {
               [Sequelize.Op.lte]: new Date(currentdate),
             },
@@ -3954,7 +4130,7 @@ exports.validateUploadExcel = async (req, res, next) => {
               { endDate: { [Sequelize.Op.eq]: null } },
             ],
           },
-          required: false,
+          required: isBranchScoped,
           attributes: ['branchID'],
           include: [
             {

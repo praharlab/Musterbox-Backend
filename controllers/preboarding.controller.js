@@ -39,6 +39,14 @@ const {
   mailTemplateTypes,
   preboardingStatusTypes,
 } = require("../utils/dbUtils");
+const {
+  getPreboardingCompanyScope,
+  getPreboardingTenantScope,
+  getPreboardingTenantWhere,
+} = require("../utils/preboardingAccess");
+const {
+  resolvePublicPreboardingApplication,
+} = require("../utils/publicPreboardingApplication");
 const { sendEmailForJobApplication } = require("../middleware/sendemail");
 const JobApplication = require("../models/jobApplication");
 const UserInbox = require("../models/UserInbox");
@@ -74,46 +82,179 @@ exports.postAddPreboarding = async (req, res, next) => {
       employeeType,
       nationality,
       jobApplicationID,
+      jobPostingID,
+      preboardingMasterID,
     } = await req.body;
 
-    if (!nestedBody || nestedBody.length == 0) {
-      nestedBody = [];
+    const invalidCandidateFields = {};
+    const isValidName = (value) =>
+      typeof value === "string" &&
+      value.trim().length > 0 &&
+      value.length <= 100 &&
+      !/[\u0000-\u001f\u007f]/.test(value);
+    if (!isValidName(firstName)) {
+      invalidCandidateFields.firstName =
+        "Must be a non-empty name of at most 100 characters.";
     }
-    const findPreboarding = await PreboardingMaster.findOne({
-      where: {
-        secretKey,
-        status: 1,
+    if (!isValidName(lastName)) {
+      invalidCandidateFields.lastName =
+        "Must be a non-empty name of at most 100 characters.";
+    }
+    if (
+      middleName !== undefined &&
+      middleName !== null &&
+      middleName !== "" &&
+      !isValidName(middleName)
+    ) {
+      invalidCandidateFields.middleName =
+        "Must be a name of at most 100 characters.";
+    }
+
+    if (
+      typeof email !== "string" ||
+      email.length > 254 ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+    ) {
+      invalidCandidateFields.email = "Must be a valid email address.";
+    }
+
+    const phoneNumber =
+      typeof userNumber === "number" && Number.isSafeInteger(userNumber)
+        ? String(userNumber)
+        : typeof userNumber === "string"
+          ? userNumber.trim()
+          : "";
+    if (!/^\+?\d{7,15}$/.test(phoneNumber)) {
+      invalidCandidateFields.userNumber =
+        "Must contain between 7 and 15 digits.";
+    }
+
+    if (
+      dob !== undefined &&
+      dob !== null &&
+      dob !== "" &&
+      (typeof dob !== "string" ||
+        dob.length !== 10 ||
+        !moment(dob, "YYYY-MM-DD", true).isValid() ||
+        moment(dob, "YYYY-MM-DD", true).isAfter(moment(), "day"))
+    ) {
+      invalidCandidateFields.dob =
+        "Must be a valid date in YYYY-MM-DD format and not in the future.";
+    }
+
+    if (
+      preboardingstatus !== undefined &&
+      preboardingstatus !== null &&
+      preboardingstatus !== preboardingStatusTypes.SCREENING
+    ) {
+      invalidCandidateFields.preboardingstatus =
+        "Only the initial public submission state is allowed.";
+    }
+
+    if (Object.keys(invalidCandidateFields).length) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: "Invalid candidate details.",
+        errors: invalidCandidateFields,
+      });
+    }
+
+    if (!Array.isArray(nestedBody)) nestedBody = [];
+    const publicApplication = await resolvePublicPreboardingApplication({
+      secretKey,
+      jobApplicationID,
+      transaction,
+      suppliedIds: {
+        companyMasterID,
+        branchMasterID,
+        designationID,
+        jobApplicationID,
+        jobPostingID,
+        preboardingMasterID,
       },
     });
+    if (!publicApplication) {
+      await transaction.rollback();
+      return res.status(403).json({
+        status: 403,
+        message: "Authorization Denied!",
+      });
+    }
+    const {
+      preboardingMaster: findPreboarding,
+      application: findApplication,
+      jobPosting: findJobPosting,
+    } = publicApplication;
+
+    const customizeIds = [
+      ...new Set(
+        nestedBody
+          .map((item) => Number(item.preboardingFormCustomizeID))
+          .filter((id) => Number.isInteger(id) && id > 0)
+      ),
+    ];
+    const customizeFields = customizeIds.length
+      ? await PreboardingFormCustomize.findAll({
+          where: {
+            preboardingFormCustomizeID: customizeIds,
+            preboardingMasterID: findPreboarding.preboardingMasterID,
+            status: 1,
+          },
+          transaction,
+        })
+      : [];
+    if (
+      customizeFields.length !== customizeIds.length ||
+      nestedBody.some(
+        (item) =>
+          !customizeIds.includes(Number(item.preboardingFormCustomizeID))
+      )
+    ) {
+      await transaction.rollback();
+      return res.status(403).json({
+        status: 403,
+        message: "Authorization Denied!",
+      });
+    }
+    const customizeFieldsById = new Map(
+      customizeFields.map((field) => [
+        Number(field.preboardingFormCustomizeID),
+        field,
+      ])
+    );
 
     const insertPreboardingData = await Preboarding.create(
       {
         firstName,
         middleName,
         lastName,
-        userNumber,
+        userNumber: phoneNumber.replace(/^\+/, ""),
         dob,
-        designationID,
-        branchMasterID,
+        designationID: findJobPosting.designationId,
+        branchMasterID: findJobPosting.branchMasterID,
         ctc,
         joiningDate,
         address,
         email,
-        preboardingstatus,
-        companyMasterID,
+        preboardingstatus: preboardingStatusTypes.SCREENING,
+        companyMasterID: findJobPosting.companyMasterID,
         preboardingMasterID: findPreboarding.preboardingMasterID,
         userNumberCountryMasterID,
         employeeType,
         nationality,
-        jobApplicationID,
+        jobApplicationID: findApplication.jobApplicationID,
       },
       { transaction, hooks: false }
     );
 
     for (let i = 0; i < nestedBody.length; i++) {
+      const customizeField = customizeFieldsById.get(
+        Number(nestedBody[i].preboardingFormCustomizeID)
+      );
       let dataUrl = nestedBody[i].value;
       let answerValue = dataUrl;
-      if (nestedBody[i].inputType == "signature") {
+      if (customizeField.inputType == "signature") {
         answerValue = `signature_${Date.now()}.png`;
         const filePath = path.join(__dirname, "../uploads/preboarding");
         base64Topng(dataUrl, answerValue, filePath);
@@ -121,7 +262,8 @@ exports.postAddPreboarding = async (req, res, next) => {
 
       await PreboardingCustomizeFieldValue.create(
         {
-          preboardingFormCustomizeID: nestedBody[i].preboardingFormCustomizeID,
+          preboardingFormCustomizeID:
+            customizeField.preboardingFormCustomizeID,
           preboardingID: insertPreboardingData.preboardingID,
           value: answerValue,
         },
@@ -137,12 +279,12 @@ exports.postAddPreboarding = async (req, res, next) => {
         message: `${userName} has filled pre-boarding form at ${moment().format("DD/MM/YYYY HH:mm")}.`,
         assignedTo: null,
         assignedBy: null,
-        companyMasterID: +companyMasterID,
+        companyMasterID: +findJobPosting.companyMasterID,
       },
       { transaction }
     );
     await sendApplicationNotification(
-      companyMasterID,
+      findJobPosting.companyMasterID,
       userName,
       "HRPre-BoardingRequest",
       "Preboarding Request",
@@ -153,7 +295,7 @@ exports.postAddPreboarding = async (req, res, next) => {
     // Acknowledgement mail
     await sendPreboardingApplicationMail(
       insertPreboardingData.preboardingID,
-      companyMasterID,
+      findJobPosting.companyMasterID,
       mailTemplateTypes.preBoardingApplicationAcknowledgementMailTemplate,
       email,
       transaction
@@ -171,9 +313,13 @@ exports.postAddPreboarding = async (req, res, next) => {
 
 exports.getPreboardingById = async (req, res, next) => {
   try {
+    const where = getPreboardingTenantWhere(req.userDetails, req.params.id);
+    if (!where)
+      return res.status(403).json({ msg: "Authorization Denied!" });
+
     const get_one_data = await Preboarding.findOne({
       where: {
-        preboardingID: req.params.id,
+        ...where,
         status: {
           [Sequelize.Op.in]: [0, 1],
         },
@@ -255,7 +401,30 @@ exports.postUpdatePreboarding = async (req, res, next) => {
       companyMasterID,
     } = await req.body;
 
-    await Preboarding.update(
+    const where = getPreboardingTenantWhere(req.userDetails, preboardingID);
+    if (!where) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+
+    const preboarding = await Preboarding.findOne({
+      where: {
+        ...where,
+        status: { [Sequelize.Op.in]: [0, 1] },
+      },
+      transaction,
+    });
+    if (
+      !preboarding ||
+      (companyMasterID !== undefined &&
+        companyMasterID !== null &&
+        Number(companyMasterID) !== Number(preboarding.companyMasterID))
+    ) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+
+    const [updatedCount] = await Preboarding.update(
       {
         firstName,
         middleName,
@@ -266,34 +435,36 @@ exports.postUpdatePreboarding = async (req, res, next) => {
         ctc,
         joiningDate,
         preboardingstatus,
-        companyMasterID,
       },
       {
-        where: { preboardingID: preboardingID },
+        where: {
+          ...where,
+          status: { [Sequelize.Op.in]: [0, 1] },
+        },
         transaction,
         user: req.userDetails,
       }
     );
+    if (!updatedCount) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
     await UserInbox.destroy(
       {
         where: {
           activityTable: Preboarding.getTableName(),
           activityTablePK: preboardingID,
+          companyMasterID: preboarding.companyMasterID,
         },
-      },
-      { transaction }
+        transaction,
+      }
     );
-    const findPreboarding = await Preboarding.findOne({
-      where: {
-        preboardingID,
-      },
-    });
     if (preboardingstatus == preboardingStatusTypes.ACCEPT) {
       await sendPreboardingApplicationMail(
         preboardingID,
-        findPreboarding.companyMasterID,
+        preboarding.companyMasterID,
         mailTemplateTypes.preBoardingAcceptMailTemplate,
-        findPreboarding.email,
+        preboarding.email,
         transaction
       );
     }
@@ -301,9 +472,9 @@ exports.postUpdatePreboarding = async (req, res, next) => {
     if (preboardingstatus == preboardingStatusTypes.REJECT) {
       await sendPreboardingApplicationMail(
         preboardingID,
-        findPreboarding.companyMasterID,
+        preboarding.companyMasterID,
         mailTemplateTypes.preBoardingRejectMailTemplate,
-        findPreboarding.email,
+        preboarding.email,
         transaction
       );
     }
@@ -320,14 +491,45 @@ exports.postUpdatePreboarding = async (req, res, next) => {
 };
 
 exports.onboardStatusChange = async (req, res, next) => {
+  const transaction = await sequelize.transaction();
   try {
     const { preboardingID } = await req.body;
+    const where = getPreboardingTenantWhere(req.userDetails, preboardingID);
+    if (!where) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+
+    const preboarding = await Preboarding.findOne({
+      where: {
+        ...where,
+        status: { [Sequelize.Op.in]: [0, 1] },
+      },
+      transaction,
+    });
+    if (!preboarding) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+
     const updateBy = req.userDetails.userMasterId;
     const updateByIp = req.userDetails.userIpAddress;
-    await Preboarding.update(
+    const [updatedCount] = await Preboarding.update(
       { preboardingstatus: "OnBoarded", updateBy, updateByIp },
-      { where: { preboardingID: preboardingID } }
+      {
+        where: {
+          ...where,
+          status: { [Sequelize.Op.in]: [0, 1] },
+        },
+        transaction,
+        user: req.userDetails,
+      }
     );
+    if (!updatedCount) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    await transaction.commit();
     return res.status(200).json({
       status: 200,
       message: message.usermessage.updateMessage("Pre-Bording"),
@@ -352,6 +554,11 @@ exports.getPreboardingByCompanyId = async (req, res, next) => {
       branchMasterID,
       exportData,
     } = await req.body;
+
+    const tenantScope = getPreboardingTenantScope(req.userDetails);
+    if (!tenantScope) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
 
     const paginationQuery = {};
     if (page && limit) {
@@ -395,7 +602,7 @@ exports.getPreboardingByCompanyId = async (req, res, next) => {
 
     const { rows: preboardingForm, count } = await Preboarding.findAndCountAll({
       raw: true,
-      where: condition,
+      where: { [Sequelize.Op.and]: [condition, tenantScope] },
       ...paginationQuery,
       order: order,
       include: [
@@ -782,18 +989,45 @@ exports.addPreboardingMaster = async (req, res, next) => {
       companyMasterID,
       preBoardingCustomize,
     } = req.body;
+    const companyScope = getPreboardingCompanyScope(req.userDetails);
+    if (
+      !companyScope ||
+      !Number.isInteger(Number(companyMasterID)) ||
+      Number(companyMasterID) < 1 ||
+      !Array.isArray(preBoardingCustomize)
+    ) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    const company = await companyMaster.findOne({
+      where: {
+        [Sequelize.Op.and]: [
+          { companyMasterID: Number(companyMasterID), status: [0, 1] },
+          companyScope,
+        ],
+      },
+      transaction,
+      attributes: ["companyMasterID"],
+    });
+    if (!company) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
 
     const UniqueData = await PreboardingMaster.findOne({
-      where: [
-        sequelize.where(
-          sequelize.fn(
-            "TRIM",
-            sequelize.fn("LOWER", sequelize.col("preboardingMasterName"))
+      where: {
+        [Sequelize.Op.and]: [
+          sequelize.where(
+            sequelize.fn(
+              "TRIM",
+              sequelize.fn("LOWER", sequelize.col("preboardingMasterName"))
+            ),
+            preboardingMasterName.trim().toLowerCase()
           ),
-          preboardingMasterName.trim().toLowerCase()
-        ),
-        { companyMasterID: companyMasterID },
-      ],
+          { companyMasterID: Number(companyMasterID) },
+          companyScope,
+        ],
+      },
       transaction,
     });
 
@@ -852,6 +1086,33 @@ exports.updatePreboardingMaster = async (req, res, next) => {
       removeID,
     } = await req.body;
 
+    const companyScope = getPreboardingCompanyScope(req.userDetails);
+    if (!companyScope || !Array.isArray(preBoardingCustomize)) {
+      await transaction.rollback();
+      return res.status(companyScope ? 400 : 403).json({
+        msg: companyScope
+          ? "Invalid preboarding form data."
+          : "Authorization Denied!",
+      });
+    }
+    const existingMaster = await PreboardingMaster.findOne({
+      where: {
+        [Sequelize.Op.and]: [
+          { preboardingMasterID },
+          companyScope,
+        ],
+      },
+      transaction,
+    });
+    if (
+      !existingMaster ||
+      (companyMasterID !== undefined &&
+        Number(companyMasterID) !== Number(existingMaster.companyMasterID))
+    ) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+
     const UniqueData = await PreboardingMaster.findOne({
       where: {
         [Sequelize.Op.and]: [
@@ -862,7 +1123,7 @@ exports.updatePreboardingMaster = async (req, res, next) => {
             ),
             preboardingMasterName.trim().toLowerCase()
           ),
-          { companyMasterID: companyMasterID },
+          { companyMasterID: existingMaster.companyMasterID },
 
           { preboardingMasterID: { [Sequelize.Op.ne]: preboardingMasterID } },
         ],
@@ -883,21 +1144,26 @@ exports.updatePreboardingMaster = async (req, res, next) => {
       {
         preboardingMasterName,
         preboardingMasterDescription,
-        companyMasterID,
+        companyMasterID: existingMaster.companyMasterID,
       },
       {
-        where: { preboardingMasterID: preboardingMasterID },
+        where: {
+          [Sequelize.Op.and]: [{ preboardingMasterID }, companyScope],
+        },
         transaction,
         user: req.userDetails,
         individualHooks: true,
       }
     );
 
-    if (removeID.length > 0) {
+    if (Array.isArray(removeID) && removeID.length > 0) {
       await PreboardingFormCustomize.update(
         { status: 2 },
         {
-          where: { preboardingFormCustomizeID: removeID },
+          where: {
+            preboardingMasterID,
+            preboardingFormCustomizeID: removeID,
+          },
           transaction,
           user: req.userDetails,
           individualHooks: true,
@@ -933,15 +1199,24 @@ exports.updatePreboardingMaster = async (req, res, next) => {
 exports.deletePreboardingMaster = async (req, res, next) => {
   try {
     const { preboardingMasterID } = await req.body;
+    const companyScope = getPreboardingCompanyScope(req.userDetails);
+    if (!companyScope) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
 
-    await PreboardingMaster.update(
+    const [updatedCount] = await PreboardingMaster.update(
       { status: 2 },
       {
-        where: { preboardingMasterID: preboardingMasterID },
+        where: {
+          [Sequelize.Op.and]: [{ preboardingMasterID }, companyScope],
+        },
         user: req.userDetails,
         individualHooks: true,
       }
     );
+    if (!updatedCount) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
 
     return res.status(200).json({
       status: 200,
@@ -956,14 +1231,24 @@ exports.getPreboardingMaster = async (req, res, next) => {
   try {
     const { preboardingMasterID, limit, page, companyMasterID, searchQuery } =
       await req.body;
+    const companyScope = getPreboardingCompanyScope(req.userDetails);
+    if (!companyScope) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
 
     if (preboardingMasterID) {
       const getPreboardingMasters = await PreboardingMaster.findOne({
         raw: true,
         where: {
-          preboardingMasterID: preboardingMasterID,
+          [Sequelize.Op.and]: [
+            { preboardingMasterID, status: 1 },
+            companyScope,
+          ],
         },
       });
+      if (!getPreboardingMasters) {
+        return res.status(403).json({ msg: "Authorization Denied!" });
+      }
 
       const getPreboardingCustomize = await PreboardingFormCustomize.findAll({
         raw: true,
@@ -1030,7 +1315,7 @@ exports.getPreboardingMaster = async (req, res, next) => {
     const { rows: preBoardingMasters, count } =
       await PreboardingMaster.findAndCountAll({
         raw: true,
-        where: condition,
+        where: { [Sequelize.Op.and]: [condition, companyScope] },
         ...paginationQuery,
         order,
         include: [{ model: companyMaster, attributes: ["companyName"] }],
@@ -1233,11 +1518,16 @@ exports.updatePreboardingOfferLetter = async (req, res, next) => {
   try {
     const { preboardingID, offerLetterID } = await req.body;
     let { offerLetterHTML } = await req.body;
+    const preboardingWhere = getPreboardingTenantWhere(
+      req.userDetails,
+      preboardingID
+    );
+    if (!preboardingWhere) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
     const getPreboarding = await Preboarding.findOne({
       raw: true,
-      where: {
-        preboardingID: preboardingID,
-      },
+      where: preboardingWhere,
       include: [
         { model: companyMaster, attributes: ["companyMasterID", "letterHead"] },
       ],
@@ -1247,6 +1537,8 @@ exports.updatePreboardingOfferLetter = async (req, res, next) => {
       raw: true,
       where: {
         offerLetterID: offerLetterID,
+        companyMasterID: getPreboarding && getPreboarding.companyMasterID,
+        status: 1,
       },
     });
 
@@ -1315,7 +1607,7 @@ exports.updatePreboardingOfferLetter = async (req, res, next) => {
         offerLetterHTML: offerletterHTML,
       },
       {
-        where: { preboardingID: preboardingID },
+        where: preboardingWhere,
         user: req.userDetails,
       }
     );
@@ -1397,8 +1689,35 @@ async function sendPreboardingApplicationMail(
 
 exports.sendMailForAcceptance = async (req, res, next) => {
   try {
+    const preboardingWhere = getPreboardingTenantWhere(
+      req.userDetails,
+      req.body.preboardingID
+    );
+    if (!preboardingWhere) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+
+    const data = await Preboarding.findOne({
+      raw: true,
+      where: preboardingWhere,
+      include: [
+        { model: companyMaster, attributes: ["companyName", "companyEmail"] },
+        { model: BranchMaster, attributes: ["branchName", "branchAddress"] },
+        { model: Designation, attributes: ["designationName"] },
+      ],
+    });
+    if (!data) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    if (
+      req.body.comapnyID &&
+      Number(req.body.comapnyID) !== Number(data.companyMasterID)
+    ) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+
     const findNotificationPolicy = await findCompanyNotificationPolicy(
-      req.body.comapnyID
+      data.companyMasterID
     );
     if (!findNotificationPolicy) {
       return res.status(200).json({
@@ -1407,17 +1726,6 @@ exports.sendMailForAcceptance = async (req, res, next) => {
       });
     }
 
-    const data = await Preboarding.findOne({
-      raw: true,
-      where: {
-        preboardingID: req.body.preboardingID,
-      },
-      include: [
-        { model: companyMaster, attributes: ["companyName", "companyEmail"] },
-        { model: BranchMaster, attributes: ["branchName", "branchAddress"] },
-        { model: Designation, attributes: ["designationName"] },
-      ],
-    });
     if (!data.email) {
       return res.status(200).json({
         status: 401,
@@ -1490,7 +1798,7 @@ exports.sendMailForAcceptance = async (req, res, next) => {
 
     await Preboarding.update(
       { acceptanceStatus: 1 },
-      { where: { preboardingID: req.body.preboardingID } }
+      { where: preboardingWhere, user: req.userDetails }
     );
 
     return res
@@ -1689,9 +1997,30 @@ exports.getOfferResponse = async (req, res) => {
 exports.sendMailForPrebordingDocs = async (req, res, next) => {
   try {
     const json = JSON.stringify(req.body);
+    const preboardingWhere = getPreboardingTenantWhere(
+      req.userDetails,
+      req.body.preboardingID
+    );
+    if (!preboardingWhere) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    const data = await Preboarding.findOne({
+      raw: true,
+      where: preboardingWhere,
+      include: [{ model: companyMaster, attributes: ["companyName"] }],
+    });
+    if (!data) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
+    if (
+      req.body.comapnyID &&
+      Number(req.body.comapnyID) !== Number(data.companyMasterID)
+    ) {
+      return res.status(403).json({ msg: "Authorization Denied!" });
+    }
 
     const findNotificationPolicy = await findCompanyNotificationPolicy(
-      req.body.comapnyID
+      data.companyMasterID
     );
     if (!findNotificationPolicy) {
       return res.status(200).json({
@@ -1700,13 +2029,6 @@ exports.sendMailForPrebordingDocs = async (req, res, next) => {
       });
     }
 
-    const data = await Preboarding.findOne({
-      raw: true,
-      where: {
-        preboardingID: req.body.preboardingID,
-      },
-      include: [{ model: companyMaster, attributes: ["companyName"] }],
-    });
     if (!data.email) {
       return res.status(200).json({
         status: 401,
@@ -1752,7 +2074,7 @@ exports.sendMailForPrebordingDocs = async (req, res, next) => {
     };
     await Preboarding.update(
       { docUploadStatus: 1 },
-      { where: { preboardingID: req.body.preboardingID } }
+      { where: preboardingWhere, user: req.userDetails }
     );
     sendEmailForPrebordDocs(payload);
     return res

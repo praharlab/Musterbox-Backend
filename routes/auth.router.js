@@ -1,21 +1,41 @@
 const express = require('express');
 const authcontroller = require('../controllers/auth.controller');
+const { platformPostLogin } = require('../controllers/platformPostLogin.controller');
 const { verifyToken } = require('../middleware/tokenverify');
 const router = express.Router();
-const { uploaduserphoto } = require('../middleware/upload');
+const {
+  uploadUserPhotoToMemory,
+  persistUserPhoto,
+} = require('../middleware/upload');
+const temporarilyUnavailable = require('../middleware/temporarilyUnavailable');
+const { permissionAccess } = require('../middleware/permissionAccess');
 
 router.post('/v1/login', authcontroller.login); //  Login
 router.post('/v1/mobilelogin', authcontroller.mobilelogin); //  Mobile Login
+router.post('/v1/platform-postlogin', verifyToken, platformPostLogin);
 router.post('/v1/changepassword', verifyToken, authcontroller.changepassword); //  Change Password
-router.get('/v1/profile/:id', verifyToken, authcontroller.getprofile); //  Profile
 router.get(
-  '/v1/getprofileWithCutomizeFields/:id',
+  '/v1/profile/:userMasterID',
   verifyToken,
+  permissionAccess,
+  authcontroller.getprofile
+); //  Profile
+router.get(
+  '/v1/getprofileWithCutomizeFields/:userMasterID',
+  verifyToken,
+  permissionAccess,
   authcontroller.getprofileWithCutomizeFields
 ); //  Profile
-router.post('/v1/editprofile', uploaduserphoto, authcontroller.editprofile); //update by id
-router.post('/v1/forgot', authcontroller.forgot); //  Forgot Password
-router.post('/v1/reset', authcontroller.otpverifyandchangepassword); //  Reset Password
+router.post(
+  '/v1/editprofile',
+  verifyToken,
+  uploadUserPhotoToMemory,
+  permissionAccess,
+  persistUserPhoto,
+  authcontroller.editprofile
+); //update by id
+router.post('/v1/forgot', temporarilyUnavailable);
+router.post('/v1/reset', temporarilyUnavailable);
 
 router.post('/v1/dashboardcheck', verifyToken, authcontroller.dashboardcheck); //  Dashboard
 
@@ -30,18 +50,15 @@ router.post(
   authcontroller.finalcheckpermission
 );
 
-router.post('/v1/resetpassword', authcontroller.resetpassword);
+router.post('/v1/resetpassword', verifyToken, authcontroller.resetpassword);
 router.get('/v1/birthday', verifyToken, authcontroller.birthday);
 router.get('/v1/anniversary', verifyToken, authcontroller.anniversary);
 router.get('/v1/user-pages', verifyToken, authcontroller.pageSearch);
 router.post('/v1/userLogout', verifyToken, authcontroller.userLogout);
 
-router.post(
-  '/v1/changepasswordMultipleEmp',
-  authcontroller.changepasswordMultipleEmp
-);
+router.post('/v1/changepasswordMultipleEmp', temporarilyUnavailable);
 
-router.post('/v1/forgotpasswordOtpMARS', authcontroller.forgotpasswordOtpMARS); //  Forgot Password
-router.post('/v1/checkPasswordTokenMARS', authcontroller.checkPasswordTokenMARS); //  Forgot Password
+router.post('/v1/forgotpasswordOtpMARS', temporarilyUnavailable);
+router.post('/v1/checkPasswordTokenMARS', temporarilyUnavailable);
 
 module.exports = router;

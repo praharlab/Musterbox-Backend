@@ -8,9 +8,94 @@ const UserMaster = require('../models/userMaster');
 const e = require('express');
 const sequelize = require('../config/database');
 const { accessibleUsers } = require('../utils/commonUtilFunctions');
+const { isLimitExceeded } = require('../utils/subscriptionLimits');
+const { roleType } = require('../utils/dbUtils');
 
 const { asiaKolkataDateTime } = require('../utils/commonUtilFunctions');
 const { generateExcel } = require('../utils/exportData');
+
+async function getTrackingLimitData(companyMasterID, transaction, excludeID) {
+  const company = await companyMasters.findOne({
+    where: { companyMasterID, status: 1 },
+    attributes: ['companyMasterID', 'parentCompanyMasterID'],
+    transaction,
+  });
+
+  if (!company) {
+    return null;
+  }
+
+  const rootCompanyMasterID = Number(company.parentCompanyMasterID)
+    ? Number(company.parentCompanyMasterID)
+    : Number(company.companyMasterID);
+  const companies = await companyMasters.findAll({
+    where: {
+      [Sequelize.Op.or]: [
+        { companyMasterID: rootCompanyMasterID },
+        { parentCompanyMasterID: rootCompanyMasterID },
+      ],
+      status: 1,
+    },
+    attributes: ['companyMasterID'],
+    transaction,
+  });
+  const companyIDs = companies.map((item) => item.companyMasterID);
+  const subscriptions = await CompanySubscriptionMaster.findAll({
+    where: { companyMasterID: companyIDs, status: 1 },
+    order: [['companyMasterID', 'ASC']],
+    transaction,
+    lock: transaction ? transaction.LOCK.UPDATE : undefined,
+  });
+  const subscription =
+    subscriptions.find(
+      (item) => Number(item.companyMasterID) === rootCompanyMasterID
+    ) || subscriptions[0];
+
+  if (!subscription) {
+    return { companyIDs, subscription: null };
+  }
+
+  const trackingWhere = {
+    companyMasterID: companyIDs,
+    trackStatus: 1,
+  };
+  if (excludeID) {
+    trackingWhere.userTrackingID = { [Sequelize.Op.ne]: excludeID };
+  }
+
+  const totalCount = await UserTracking.count({
+    where: trackingWhere,
+    transaction,
+  });
+  const exceeded = isLimitExceeded(totalCount, subscription.totalTracking);
+  subscription.setDataValue('totalCount', totalCount);
+  subscription.setDataValue('exceed', exceeded);
+
+  return { companyIDs, subscription, totalCount, exceeded };
+}
+
+function missingTrackingPlanResponse(res) {
+  return res.status(200).json({
+    status: 401,
+    message: message.usermessage.usersubscribeplan,
+  });
+}
+
+function getTrackingAccess(req) {
+  const isPlatformSuperAdmin = Number(req.userDetails.admin) === 2;
+  const isBranchScoped =
+    req.userDetails.role.roleType == roleType.BRANCH_WISE;
+  return {
+    companyMasterIDs: isPlatformSuperAdmin
+      ? null
+      : req.userDetails.accessibleCompanies || [req.userDetails.companyMasterId],
+    userScope: isPlatformSuperAdmin
+      ? {}
+      : isBranchScoped && !req.userDetails.accessibleBranches.length
+        ? { where: { userMasterID: [] } }
+        : accessibleUsers(req.userDetails),
+  };
+}
 /**
  * save userTracking data.
  *
@@ -30,38 +115,77 @@ exports.postAddUserTracking = async (req, res, next) => {
       statusMonitoring,
       notifyReportTo,
     } = await req.body;
-    let userTracking = await UserTracking.findAll({
-      where: {
-        userMasterID: userMasterID,
-        trackStatus: 1,
-      },
+    const result = await sequelize.transaction(async (transaction) => {
+      const activeTracking = await UserTracking.findOne({
+        where: { userMasterID, trackStatus: 1 },
+        transaction,
+      });
+
+      if (activeTracking) {
+        return { reason: 'duplicate' };
+      }
+
+      if (Number(trackStatus) === 1) {
+        const trackingLimitData = await getTrackingLimitData(
+          companyMasterID,
+          transaction
+        );
+        if (!trackingLimitData) {
+          return { reason: 'companyNotFound' };
+        }
+        if (!trackingLimitData.subscription) {
+          return { reason: 'subscriptionNotFound' };
+        }
+        if (trackingLimitData.exceeded) {
+          return {
+            reason: 'limitExceeded',
+            subscription: trackingLimitData.subscription,
+          };
+        }
+      }
+
+      await UserTracking.create(
+        {
+          userMasterID,
+          companyMasterID,
+          trackStatus,
+          trackingTime,
+          createBy,
+          createByIp,
+          statusMonitoring,
+          notifyReportTo,
+        },
+        { transaction }
+      );
+      return { reason: 'created' };
     });
 
-    if (userTracking.length > 0) {
-      res
+    if (result.reason === 'duplicate') {
+      return res
         .status(200)
         .json({ status: 401, message: 'User for Tracking already exists.' });
-    } else {
-      let result = await sequelize.transaction(async (t) => {
-        let insert_db_status = await UserTracking.create(
-          {
-            userMasterID,
-            companyMasterID,
-            trackStatus,
-            trackingTime,
-            createBy,
-            createByIp,
-            statusMonitoring,
-            notifyReportTo,
-          },
-          { transaction: t }
-        );
-      });
-      res.status(200).json({
-        status: 200,
-        message: message.usermessage.usertrackingadd,
+    }
+    if (result.reason === 'companyNotFound') {
+      return res.status(200).json({
+        status: 404,
+        message: message.usermessage.notFoundMessage('Company'),
       });
     }
+    if (result.reason === 'subscriptionNotFound') {
+      return missingTrackingPlanResponse(res);
+    }
+    if (result.reason === 'limitExceeded') {
+      return res.status(200).json({
+        status: 401,
+        message: message.usermessage.usertrackingexceed,
+        data: result.subscription,
+      });
+    }
+
+    return res.status(200).json({
+      status: 200,
+      message: message.usermessage.usertrackingadd,
+    });
   } catch (err) {
     next(err);
   }
@@ -73,87 +197,26 @@ exports.postAddUserTracking = async (req, res, next) => {
  */
 exports.postCheckTracking = async (req, res, next) => {
   try {
-    let { companyMasterID } = await req.body;
-    let companyTree, check_tracking;
+    const { companyMasterID } = req.body;
+    const trackingLimitData = await getTrackingLimitData(companyMasterID);
 
-    const currCompany = await companyMasters.findOne({
-      where: { companyMasterID: companyMasterID, status: 1 },
-      attributes: ['companyMasterID', 'parentCompanyMasterID'],
-      raw: true,
-    });
-
-    if (+currCompany.parentCompanyMasterID) {
-      const allCompany = await companyMasters.findAll({
-        where: {
-          [Sequelize.Op.or]: [
-            { companyMasterID: +currCompany.parentCompanyMasterID },
-            { parentCompanyMasterID: +currCompany.parentCompanyMasterID },
-          ],
-          status: 1,
-        },
-        include: {
-          model: CompanySubscriptionMaster,
-          required: false,
-          where: { status: 1 },
-        },
-      });
-
-      companyTree = allCompany.map((item) => item.companyMasterID);
-      check_tracking = allCompany.find(
-        (item) =>
-          item.toJSON().companySubscriptions.length &&
-          item.toJSON().companySubscriptions[0].companyPlanMasterID
-      );
-    } else {
-      const allCompany = await companyMasters.findAll({
-        where: {
-          [Sequelize.Op.or]: [
-            { companyMasterID: +companyMasterID },
-            { parentCompanyMasterID: +companyMasterID },
-          ],
-          status: 1,
-        },
-        include: {
-          model: CompanySubscriptionMaster,
-          required: false,
-          where: { status: 1 },
-        },
-      });
-
-      companyTree = allCompany.map((item) => item.companyMasterID);
-      check_tracking = allCompany.find(
-        (item) =>
-          item.toJSON().companySubscriptions.length &&
-          item.toJSON().companySubscriptions[0].companyPlanMasterID
-      );
-    }
-    check_tracking = check_tracking.toJSON().companySubscriptions[0];
-
-    const totalcount = await UserTracking.count({
-      raw: true,
-      where: {
-        companyMasterID: companyTree,
-        trackStatus: 1,
-      },
-    });
-
-    check_tracking.totalCount = totalcount;
-
-    if (totalcount >= check_tracking.totalTracking) {
-      check_tracking.exceed = true;
-      res.status(200).json({
-        status: 200,
-        message: message.usermessage.usertrackingexceed,
-        data: check_tracking,
-      });
-    } else {
-      check_tracking.exceed = false;
-      res.status(200).json({
-        status: 200,
-        message: message.usermessage.usertrackingallow,
-        data: check_tracking,
+    if (!trackingLimitData) {
+      return res.status(200).json({
+        status: 404,
+        message: message.usermessage.notFoundMessage('Company'),
       });
     }
+    if (!trackingLimitData.subscription) {
+      return missingTrackingPlanResponse(res);
+    }
+
+    return res.status(200).json({
+      status: 200,
+      message: trackingLimitData.exceeded
+        ? message.usermessage.usertrackingexceed
+        : message.usermessage.usertrackingallow,
+      data: trackingLimitData.subscription,
+    });
   } catch (err) {
     next(err);
   }
@@ -167,13 +230,22 @@ exports.postCheckTracking = async (req, res, next) => {
 
 exports.getUserTrackingById = async (req, res, next) => {
   try {
+    const access = getTrackingAccess(req);
     let get_one_data = await UserTracking.findOne({
       where: {
         userTrackingID: req.params.id,
         trackStatus: 1,
+        ...(access.companyMasterIDs
+          ? { companyMasterID: access.companyMasterIDs }
+          : {}),
       },
       include: [
-        { model: UserMaster, as: 'user' },
+        {
+          model: UserMaster,
+          as: 'user',
+          required: true,
+          ...access.userScope,
+        },
         { model: companyMasters, as: 'company' },
       ],
     });
@@ -198,16 +270,24 @@ exports.getUserTrackingById = async (req, res, next) => {
 
 exports.getUserTrackingByCompanyId = async (req, res, next) => {
   try {
+    const access = getTrackingAccess(req);
     const { companyMasterID, limit, page, searchQuery, exportData } =
-      await req.body;
+      req.body;
 
     const condition = {};
 
     condition.trackStatus = 1;
 
     if (companyMasterID) {
-      req.userDetails.accessibleCompanies = companyMasterID;
+      if (
+        access.companyMasterIDs &&
+        !access.companyMasterIDs.map(Number).includes(Number(companyMasterID))
+      ) {
+        return res.status(403).json({ msg: 'Authorization Denied!' });
+      }
       condition.companyMasterID = companyMasterID;
+    } else if (access.companyMasterIDs) {
+      condition.companyMasterID = access.companyMasterIDs;
     }
 
     if (searchQuery)
@@ -246,7 +326,7 @@ exports.getUserTrackingByCompanyId = async (req, res, next) => {
           model: UserMaster,
           as: 'user',
           required: true,
-          ...accessibleUsers(req.userDetails),
+          ...access.userScope,
         },
         {
           model: companyMasters,
@@ -299,41 +379,96 @@ exports.getUserTrackingByCompanyId = async (req, res, next) => {
  */
 exports.postUpdateUserTracking = async (req, res, next) => {
   try {
+    const access = getTrackingAccess(req);
     let {
       userTrackingID,
-      userMasterID,
-      companyMasterID,
       trackingTime,
       trackStatus,
-      updateBy,
-      updateByIp,
       statusMonitoring,
       notifyReportTo,
-    } = await req.body;
+    } = req.body;
 
-    let result = await sequelize.transaction(async (t) => {
-      let change_data_status = await UserTracking.update(
+    const result = await sequelize.transaction(async (transaction) => {
+      const currentTracking = await UserTracking.findOne({
+        where: {
+          userTrackingID,
+          ...(access.companyMasterIDs
+            ? { companyMasterID: access.companyMasterIDs }
+            : {}),
+        },
+        include: [
+          {
+            model: UserMaster,
+            as: 'user',
+            required: true,
+            ...access.userScope,
+          },
+        ],
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+      if (!currentTracking) {
+        return { reason: 'notFound' };
+      }
+
+      if (
+        Number(trackStatus) === 1 &&
+        Number(currentTracking.trackStatus) !== 1
+      ) {
+        const trackingLimitData = await getTrackingLimitData(
+          currentTracking.companyMasterID,
+          transaction,
+          userTrackingID
+        );
+        if (!trackingLimitData || !trackingLimitData.subscription) {
+          return { reason: 'subscriptionNotFound' };
+        }
+        if (trackingLimitData.exceeded) {
+          return {
+            reason: 'limitExceeded',
+            subscription: trackingLimitData.subscription,
+          };
+        }
+      }
+
+      await UserTracking.update(
         {
-          userMasterID,
-          companyMasterID,
           trackingTime,
           trackStatus,
-          updateBy,
-          updateByIp,
+          updateBy: req.userDetails.userMasterId,
+          updateByIp: req.userDetails.userIpAddress,
           statusMonitoring,
           notifyReportTo,
         },
         {
-          where: { userTrackingID: userTrackingID },
-          transaction: t,
+          where: {
+            userTrackingID,
+            companyMasterID: currentTracking.companyMasterID,
+            userMasterID: currentTracking.userMasterID,
+          },
+          transaction,
         }
       );
-
-      res
-        .status(200)
-        .json({ status: 200, message: message.usermessage.usertrackingupdate });
-      return change_data_status;
+      return { reason: 'updated' };
     });
+
+    if (result.reason === 'notFound') {
+      return res.status(404).json({ msg: 'User tracking record not found.' });
+    }
+    if (result.reason === 'subscriptionNotFound') {
+      return missingTrackingPlanResponse(res);
+    }
+    if (result.reason === 'limitExceeded') {
+      return res.status(200).json({
+        status: 401,
+        message: message.usermessage.usertrackingexceed,
+        data: result.subscription,
+      });
+    }
+    return res
+      .status(200)
+      .json({ status: 200, message: message.usermessage.usertrackingupdate });
   } catch (err) {
     if (!err.statusCode) {
       res.status(200).json({ status: 401, message: err.message, data: {} });
@@ -349,23 +484,86 @@ exports.postUpdateUserTracking = async (req, res, next) => {
  */
 exports.postDisableUserTracking = async (req, res, next) => {
   try {
-    let { userTrackingID, trackStatus } = await req.body;
-    let result = await sequelize.transaction(async (t) => {
-      let change_data_status = await UserTracking.update(
+    let { userTrackingID, trackStatus } = req.body;
+    const result = await sequelize.transaction(async (transaction) => {
+      const access = getTrackingAccess(req);
+      const currentTracking = await UserTracking.findOne({
+        where: {
+          userTrackingID,
+          ...(access.companyMasterIDs
+            ? { companyMasterID: access.companyMasterIDs }
+            : {}),
+        },
+        include: [
+          {
+            model: UserMaster,
+            as: 'user',
+            required: true,
+            ...access.userScope,
+          },
+        ],
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+
+      if (
+        !currentTracking
+      ) {
+        return { reason: 'notFound' };
+      }
+
+      if (
+        Number(trackStatus) === 1 &&
+        Number(currentTracking.trackStatus) !== 1
+      ) {
+        const trackingLimitData = await getTrackingLimitData(
+          currentTracking.companyMasterID,
+          transaction,
+          userTrackingID
+        );
+        if (!trackingLimitData || !trackingLimitData.subscription) {
+          return { reason: 'subscriptionNotFound' };
+        }
+        if (trackingLimitData.exceeded) {
+          return {
+            reason: 'limitExceeded',
+            subscription: trackingLimitData.subscription,
+          };
+        }
+      }
+
+      await UserTracking.update(
         {
           trackStatus,
         },
         {
-          where: { userTrackingID: userTrackingID },
-          transaction: t,
+          where: {
+            userTrackingID,
+            companyMasterID: currentTracking.companyMasterID,
+            userMasterID: currentTracking.userMasterID,
+          },
+          transaction,
         }
       );
+      return { reason: 'updated' };
+    });
 
-      res.status(200).json({
-        status: 200,
-        message: message.usermessage.usertrackingdisabled,
+    if (result.reason === 'notFound') {
+      return res.status(404).json({ msg: 'User tracking record not found.' });
+    }
+    if (result.reason === 'subscriptionNotFound') {
+      return missingTrackingPlanResponse(res);
+    }
+    if (result.reason === 'limitExceeded') {
+      return res.status(200).json({
+        status: 401,
+        message: message.usermessage.usertrackingexceed,
+        data: result.subscription,
       });
-      return change_data_status;
+    }
+    return res.status(200).json({
+      status: 200,
+      message: message.usermessage.usertrackingdisabled,
     });
   } catch (err) {
     if (!err.statusCode) {

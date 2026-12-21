@@ -16,16 +16,20 @@
 
 const cron = require('node-cron');
 const expenseController = require('./controllers/userExpense.controller');
-const joiningDocumentController = require('./controllers/joiningDocument.controller');
 require('dotenv').config();
 
-if (process.env.NODE_ENV === 'production') {
-  console.log('Cron set Successfully', new Date());
-  cron.schedule('10 15 * * *', () => {
-    console.log('Auto ERP sync task at 13:05 Noon', new Date());
-    expenseController.erpExpenseAutoSync();
-  });
-}
+const setupCron = () => {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    process.env.ENABLE_ERP_CRON === 'true'
+  ) {
+    console.log('Cron set Successfully', new Date());
+    cron.schedule('10 15 * * *', () => {
+      console.log('Auto ERP sync task at 13:05 Noon', new Date());
+      expenseController.erpExpenseAutoSync();
+    });
+  }
+};
 
 /**
  * DO NOT REMOVE
@@ -44,3 +48,5 @@ if (process.env.NODE_ENV === 'production') {
 //         joiningDocumentController.expiryJoiningCron();
 //     });
 // }
+
+module.exports = setupCron;

@@ -79,6 +79,14 @@ Additional optional values may be required depending on features you use, such a
 - SMTP mail values for outgoing emails
 - App branding values (`PROJECT_NAME`, `APP_URL`, `PREBOARDING_APP_URL`)
 
+For production deployments, configure `CORS_ORIGINS` as a comma-separated list of exact frontend origins. For the Musterbox Amplify frontend, set:
+
+```env
+CORS_ORIGINS=https://main.d3qeuza8fq4kx1.amplifyapp.com
+```
+
+Do not use wildcard origins in production. This setting applies to both HTTP and Socket.IO; if it is unset in production, cross-origin requests are denied.
+
 > Important: do not commit the `.env` file. It is intended for local secrets and should remain untracked.
 
 ## Install dependencies

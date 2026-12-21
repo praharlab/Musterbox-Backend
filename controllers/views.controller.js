@@ -1,4 +1,3 @@
-const { usermessage } = require('../response_message/message');
 const { executeQuery } = require('./common.controller');
 const views = [
   {
@@ -122,18 +121,3 @@ for (var view of views) {
 }
 
 exports.views = views;
-
-exports.createViews = async (req, res, next) => {
-  try {
-    let result;
-    for (const v of views) {
-      result = await executeQuery(v['definition']);
-    }
-    res.status(200).json({ status: 200, message: usermessage.viewcreated });
-  } catch (err) {
-    if (!err.statusCode) {
-      res.status(200).json({ status: 401, message: err.message, data: {} });
-    }
-    next(err);
-  }
-};

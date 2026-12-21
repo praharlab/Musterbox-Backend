@@ -1,10 +1,19 @@
 const express = require('express');
 const biometricIntegration = require('../controllers/biometricIntegration.controller');
 const router = express.Router();
+const { permissionAccess } = require('../middleware/permissionAccess');
 
 router.post('/v1/add', biometricIntegration.postAddBiometricIntegration); // save data
-router.post('/v1/getAll', biometricIntegration.getAllBiometricIntegration); // get all data
-router.get('/v1/getbyid/:id', biometricIntegration.getBiometricIntegrationById); // get by ID
+router.post(
+  '/v1/getAll',
+  permissionAccess,
+  biometricIntegration.getAllBiometricIntegration
+); // get all data
+router.get(
+  '/v1/getbyid/:id',
+  permissionAccess,
+  biometricIntegration.getBiometricIntegrationById
+); // get by ID
 router.post('/v1/statusChange', biometricIntegration.poststatuschange); // status change
 router.post(
   '/v1/delete',

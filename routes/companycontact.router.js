@@ -8,10 +8,15 @@ const {
   uploadUserDocument,
 } = require('../middleware/upload');
 const { permissionAccess } = require('../middleware/permissionAccess');
+const temporarilyUnavailable = require('../middleware/temporarilyUnavailable');
+const {
+  rejectPlatformSuperAdminCreation,
+} = require('../middleware/rejectPlatformSuperAdminCreation');
 
 router.post(
   '/v1/add',
   permissionAccess,
+  rejectPlatformSuperAdminCreation,
   uploadUserDocument,
   companyContactController.postAddCompanyContact
 ); // save data
@@ -21,7 +26,7 @@ router.post(
   companyContactController.getAllcompanycontact
 ); // get all data
 router.get(
-  '/v1/getbyid/:id',
+  '/v1/getbyid/:userMasterID',
   permissionAccess,
   companyContactController.getCompanyContactId
 ); //get by id
@@ -71,11 +76,7 @@ router.post(
   permissionAccess,
   companyContactController.removeuniqueid
 );
-router.post(
-  '/v1/changeallpassword',
-  permissionAccess,
-  companyContactController.changeallpassword
-);
+router.post('/v1/changeallpassword', temporarilyUnavailable);
 router.post(
   '/v1/getAllBranchcontact',
   permissionAccess,
@@ -86,7 +87,11 @@ router.post(
   permissionAccess,
   companyContactController.getAllcontact
 ); // get all employee by branch id
-router.post('/v1/getAllCC', companyContactController.getAllBranchcontact); // get all employee by branch id
+router.post(
+  '/v1/getAllCC',
+  permissionAccess,
+  companyContactController.getAllBranchcontact
+); // get all employee by branch id
 router.post(
   '/v1/getbranchcontactBydate',
   permissionAccess,
@@ -225,6 +230,10 @@ router.post(
   companyContactController.bulkDownloadProfilePics
 );
 
-router.get('/v1/getUserById/:id', companyContactController.getUserById);
+router.get(
+  '/v1/getUserById/:userMasterID',
+  permissionAccess,
+  companyContactController.getUserById
+);
 
 module.exports = router;

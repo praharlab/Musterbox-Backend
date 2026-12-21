@@ -1,21 +1,42 @@
 const express = require("express");
 const userleaveController = require("../controllers/userleave.controller");
 const router = express.Router();
-const { configureMulter, handleMulterErrors } = require("../middleware/multer");
+const {
+  configureMulterMemory,
+  handleMulterErrors,
+} = require("../middleware/multer");
 const { permissionAccess } = require("../middleware/permissionAccess");
-const { uploadfile } = require("../middleware/upload");
-const path = require("path");
+const {
+  authorizeBulkLeaveTargets,
+  authorizeLeaveRecord,
+  authorizeLeaveUserTarget,
+  authorizeManualLeaveCompany,
+  authorizeOutdoorDutyRecord,
+  authorizeSingleLeaveTarget,
+  persistManualLeaveExcel,
+  persistLeaveAttachments,
+} = require("../middleware/leaveRecordAuthorization");
+const requireCompanyAdminRole = require("../middleware/requireCompanyAdminRole");
 
-const multerMiddleware = configureMulter(
-  path.join(__dirname, "../uploads/employee-leave-attachment"),
+const multerMiddleware = configureMulterMemory(
   1024 * 1024 * 10,
   ["image/jpeg", "image/png", "image/jpg", "application/pdf"]
 );
+const manualLeaveExcelMiddleware = configureMulterMemory(1024 * 1024 * 10, [
+  "application/vnd.ms-excel",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+]);
 
-router.post("/v1/add", permissionAccess, userleaveController.postAddLeave); //save the data Not Used
+router.post(
+  "/v1/add",
+  permissionAccess,
+  authorizeSingleLeaveTarget,
+  userleaveController.postAddLeave
+); //save the data Not Used
 router.post(
   "/v1/bulk/add",
   permissionAccess,
+  authorizeBulkLeaveTargets,
   userleaveController.postBulkAddLeave
 ); //Bulk Save the data  Not Used
 
@@ -24,6 +45,8 @@ router.post(
   multerMiddleware.array("attachment", 10),
   handleMulterErrors,
   permissionAccess,
+  authorizeBulkLeaveTargets,
+  persistLeaveAttachments,
   userleaveController.postBulkAddLeave_Web
 ); //Bulk Save the data
 
@@ -43,6 +66,7 @@ router.post(
 router.get(
   "/v1/getbyid/:id",
   permissionAccess,
+  authorizeLeaveRecord,
   userleaveController.getLeaveById
 ); //get data by userleaveappid
 router.post(
@@ -50,11 +74,14 @@ router.post(
   multerMiddleware.single("attachment"),
   handleMulterErrors,
   permissionAccess,
+  authorizeLeaveRecord,
+  persistLeaveAttachments,
   userleaveController.updateUserData
 ); //update the data by id
 router.post(
   "/v1/status",
   permissionAccess,
+  authorizeLeaveRecord,
   userleaveController.poststatuschange
 ); //update the status
 router.get(
@@ -65,6 +92,7 @@ router.get(
 router.get(
   "/v1/delete/:id",
   permissionAccess,
+  authorizeLeaveRecord,
   userleaveController.deleteUserData
 ); //delete data
 router.post(
@@ -76,6 +104,7 @@ router.post(
 router.get(
   "/v1/LeavedetailById/:id",
   permissionAccess,
+  authorizeLeaveRecord,
   userleaveController.getLeaveByLeaveId
 );
 router.get(
@@ -102,31 +131,52 @@ router.get(
 );
 router.post(
   "/v1/validateExcel",
-  uploadfile,
+  manualLeaveExcelMiddleware.single("file"),
+  handleMulterErrors,
+  permissionAccess,
+  requireCompanyAdminRole,
+  authorizeManualLeaveCompany,
+  persistManualLeaveExcel,
   userleaveController.validateUploadExcel
 );
 
 router.post(
   "/v1/revalidateManualLeave",
+  permissionAccess,
+  requireCompanyAdminRole,
+  authorizeManualLeaveCompany,
   userleaveController.revalidateManualLeave
 );
 
 router.post(
   "/v1/addValidateManualLeave",
+  permissionAccess,
+  requireCompanyAdminRole,
+  authorizeManualLeaveCompany,
+  authorizeBulkLeaveTargets,
   userleaveController.addValidateManualLeave
 );
 
 router.post("/v1/generateDemoExcel", userleaveController.generateDemoExcel);
 
-router.post("/v1/add_Outdoor_Duty", userleaveController.addOutdoorDuty);
+router.post(
+  "/v1/add_Outdoor_Duty",
+  permissionAccess,
+  authorizeSingleLeaveTarget,
+  userleaveController.addOutdoorDuty
+);
 
 router.put(
   "/v1/update_Outdoor_Duty/:id",
+  permissionAccess,
+  authorizeOutdoorDutyRecord,
   userleaveController.updateOutdoorDuty
 );
 
 router.post(
   "/v1/listOutdoorDutyUserWise",
+  permissionAccess,
+  authorizeLeaveUserTarget,
   userleaveController.listOutdoorDutyUserWise
 );
 

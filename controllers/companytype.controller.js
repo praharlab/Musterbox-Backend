@@ -67,6 +67,7 @@ exports.getAllCompanyType = async (req, res, next) => {
     const order = [[sortByField, sortByValue]];
 
     const { rows, count } = await CompanyType.findAndCountAll({
+      attributes: ['companyTypeID', 'companyTypename'],
       where: condition,
       ...paginationQuery,
       order,
@@ -116,6 +117,7 @@ exports.getActiveCompanyType = async (req, res, next) => {
     const order = [[sortByField, sortByValue]];
 
     const { rows, count } = await CompanyType.findAndCountAll({
+      attributes: ['companyTypeID', 'companyTypename'],
       where: condition,
       ...paginationQuery,
       order,

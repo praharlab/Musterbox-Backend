@@ -13,36 +13,40 @@ const { sendEmailForOtp } = require('../middleware/sendemail');
      */
 exports.postAddmasterAdmin = async (req, res, next) => {
   try {
-    let = {
+    const {
       first_name,
       last_name,
       phone,
       email_id,
-      status,
-      createBy,
-      createByIp,
-    } = await req.body;
-    const salt = await bcrypt.genSalt(10);
-    let password = bcrypt.hashSync(req.body.password, salt);
+      password: plainPassword,
+    } = req.body;
+    if (!first_name || !last_name || !phone || !email_id || !plainPassword) {
+      return res.status(400).json({
+        status: 400,
+        message: 'Required fields are missing',
+        data: {},
+      });
+    }
+    const password = await bcrypt.hash(plainPassword, 10);
 
-    let insert_db_status = await masterAdmin.create({
+    await masterAdmin.create({
       first_name,
       last_name,
       phone,
       email_id,
       password,
-      status,
-      createBy,
-      createByIp,
+      status: 1,
+      createBy: req.masterAdminDetails.adminid,
+      createByIp: req.ip,
     });
 
-    res.json({
+    return res.json({
       status: 200,
       message: message.usermessage.masteradminadd,
       data: {},
     });
   } catch (err) {
-    next(err);
+    return next(err);
   }
 };
 
@@ -66,7 +70,10 @@ exports.login = async (req, res) => {
           data: {},
         });
       }
-      if (bcrypt.compareSync(password, user.password)) {
+      if (
+        Number(user.status) === 1 &&
+        bcrypt.compareSync(password, user.password)
+      ) {
         const token = {
           adminid: user.adminid,
         };
@@ -111,7 +118,7 @@ exports.changepassword = async (req, res) => {
   const { body } = req;
   try {
     const profile = await masterAdmin.findOne({
-      where: { adminid: body.id },
+      where: { adminid: req.masterAdminDetails.adminid, status: 1 },
     });
     if (!profile) {
       return res.json({
@@ -120,11 +127,14 @@ exports.changepassword = async (req, res) => {
         data: {},
       });
     } else {
-      if (bcrypt.compareSync(body.password, profile.password)) {
+      if (
+        body.password &&
+        body.newpassword &&
+        (await bcrypt.compare(body.password, profile.password))
+      ) {
         if (body.password != body.newpassword) {
-          const salt = await bcrypt.genSalt(10);
-          profile.password = bcrypt.hashSync(req.body.newpassword, salt);
-          profile.save();
+          profile.password = await bcrypt.hash(body.newpassword, 10);
+          await profile.save();
           return res.json({
             status: 200,
             message: message.usermessage.passwordchange,

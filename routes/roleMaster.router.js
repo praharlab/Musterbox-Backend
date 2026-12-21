@@ -1,6 +1,10 @@
 const express = require('express');
 const RoleMasterController = require('../controllers/roleMaster.controller');
+const requireCompanyAdminRole = require('../middleware/requireCompanyAdminRole');
+const requireRoleManagementScope = require('../middleware/requireRoleManagementScope');
 const router = express.Router();
+
+router.use(requireCompanyAdminRole, requireRoleManagementScope);
 
 router.post('/v1/postAddRoleMaster', RoleMasterController.postAddRoleMaster);
 router.get('/v1/getRoleMasterById/:id', RoleMasterController.getRoleMasterById);

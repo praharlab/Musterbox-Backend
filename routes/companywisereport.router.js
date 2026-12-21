@@ -24,6 +24,5 @@ router.get(
   '/v1/getCompanywiseReportByCompanyId/:id',
   companywiseReportController.getCompanywiseReportByCompanyId
 ); //delete by id
-router.post('/v1/getdataofreport', companywiseReportController.getdataofreport); //delete by id
 
 module.exports = router;

@@ -70,6 +70,11 @@ const UserMaster = sequelize.define(
       type: Sequelize.STRING,
       allowNull: true,
     },
+    tokenVersion: {
+      type: Sequelize.INTEGER,
+      allowNull: false,
+      defaultValue: 0,
+    },
     email: {
       type: Sequelize.STRING,
       allowNull: true,
@@ -97,7 +102,7 @@ const UserMaster = sequelize.define(
     },
     createBy: {
       type: Sequelize.BIGINT,
-      allowNull: false,
+      allowNull: true,
     },
     updateBy: {
       type: Sequelize.BIGINT,

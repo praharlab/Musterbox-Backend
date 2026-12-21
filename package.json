@@ -3,18 +3,21 @@
   "version": "1.0.0",
   "description": "APIs for Samword HRMS",
   "main": "index.js",
+  "engines": {
+    "node": "^18.19.1 || ^20.11.1 || >=22.0.0"
+  },
   "lint-staged": {
     "*": "npx prettier --write"
   },
   "scripts": {
     "prepare": "husky install",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test test/*.test.js",
     "dev": "nodemon app",
-    "start": "nodemon app.js",
+    "start": "node app.js",
     "format": "npx prettier --write .",
     "lint": "eslint . --ext .js,.jsx | prettier --check",
     "migration:generate": "npx sequelize-cli migration:generate --name migration --env development --config config/config.js",
-    "migration:run": "npx sequelize-cli db:migrate --env development --config config/config.js"
+    "migration:run": "node scripts/postgres-migration-runner.js"
   },
   "license": "ISC",
   "devDependencies": {
@@ -73,6 +76,7 @@
     "sequelize": "^6.37.5",
     "socket.io": "^4.8.1",
     "to-words": "^4.2.0",
+    "umzug": "2.3.0",
     "winston": "^3.17.0",
     "xhr2": "^0.2.1",
     "xlsx": "^0.18.5"

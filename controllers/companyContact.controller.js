@@ -6,6 +6,11 @@ const bcrypt = require('bcrypt');
 const readXlsxFile = require('read-excel-file/node');
 const { Sequelize } = require('sequelize');
 const Op = Sequelize.Op;
+const { hasSalaryFeatures } = require('../config/productConfiguration');
+const { isLimitExceeded } = require('../utils/subscriptionLimits');
+const {
+  respondIfPlatformSuperAdminCreation,
+} = require('../middleware/rejectPlatformSuperAdminCreation');
 const companyMasters = require('../models/companyMaster');
 const EmployeeShift = require('../models/employeeShift');
 const Shift = require('../models/shift');
@@ -57,6 +62,7 @@ const {
   allowedAttendanceSources,
   authorizationMasterTypes,
   roleType,
+  companyAccessType,
   FileUploadType,
   SkillCategoryType,
 } = require('../utils/dbUtils');
@@ -122,6 +128,119 @@ const EmployeeLateEarlyPolicy = require('../models/employeeLateEarlyPolicy');
 const LateEarlyPolicy = require('../models/lateEarlyPolicy');
 const attendanceTransaction = require('../models/attendanceTransaction');
 
+function normalizeAccessIDs(values) {
+  return [
+    ...new Set(
+      (Array.isArray(values) ? values : [values])
+        .map(Number)
+        .filter((id) => Number.isSafeInteger(id) && id > 0)
+    ),
+  ];
+}
+
+function getCompanyContactTenantScope(userDetails, requestedCompanyIDs) {
+  const isPlatformSuperAdmin = Number(userDetails && userDetails.admin) === 2;
+  if (isPlatformSuperAdmin) {
+    return null;
+  }
+
+  const accessibleCompanyIDs = normalizeAccessIDs(
+    userDetails && userDetails.accessibleCompanies !== undefined
+      ? userDetails.accessibleCompanies
+      : [userDetails && userDetails.companyMasterId]
+  );
+  const isBranchScoped =
+    !isPlatformSuperAdmin &&
+    userDetails &&
+    userDetails.role &&
+    userDetails.role.roleType === roleType.BRANCH_WISE;
+  const accessibleBranchIDs = normalizeAccessIDs(
+    userDetails && userDetails.accessibleBranches
+  );
+  const hasRequestedCompany =
+    requestedCompanyIDs !== undefined &&
+    requestedCompanyIDs !== null &&
+    requestedCompanyIDs !== '' &&
+    !(Array.isArray(requestedCompanyIDs) && !requestedCompanyIDs.length);
+  const requestedIDs = hasRequestedCompany
+    ? normalizeAccessIDs(requestedCompanyIDs)
+    : [];
+
+  if (
+    (hasRequestedCompany && !requestedIDs.length) ||
+    (!isPlatformSuperAdmin &&
+      (!accessibleCompanyIDs.length ||
+        requestedIDs.some((id) => !accessibleCompanyIDs.includes(id)))) ||
+    (isBranchScoped && !accessibleBranchIDs.length)
+  ) {
+    return null;
+  }
+
+  return {
+    isPlatformSuperAdmin,
+    isBranchScoped,
+    accessibleCompanyIDs,
+    accessibleBranchIDs,
+    companyMasterIDs: hasRequestedCompany
+      ? requestedIDs
+      : isPlatformSuperAdmin
+        ? null
+        : accessibleCompanyIDs,
+  };
+}
+
+function getCompanyContactBranchScope(scope, requestedBranchIDs) {
+  const hasRequestedBranch =
+    requestedBranchIDs !== undefined &&
+    requestedBranchIDs !== null &&
+    requestedBranchIDs !== '' &&
+    !(Array.isArray(requestedBranchIDs) && !requestedBranchIDs.length);
+  const requestedIDs = hasRequestedBranch
+    ? normalizeAccessIDs(requestedBranchIDs)
+    : [];
+
+  if (scope.isPlatformSuperAdmin) {
+    return {
+      allowed: true,
+      branchMasterIDs: hasRequestedBranch ? requestedIDs : undefined,
+    };
+  }
+  if (hasRequestedBranch && !requestedIDs.length) {
+    return { allowed: false };
+  }
+  if (scope.isBranchScoped) {
+    if (
+      !scope.accessibleBranchIDs.length ||
+      requestedIDs.some((id) => !scope.accessibleBranchIDs.includes(id))
+    ) {
+      return { allowed: false };
+    }
+    return {
+      allowed: true,
+      branchMasterIDs: hasRequestedBranch
+        ? requestedIDs
+        : scope.accessibleBranchIDs,
+    };
+  }
+  return {
+    allowed: true,
+    branchMasterIDs: hasRequestedBranch ? requestedIDs : undefined,
+  };
+}
+
+function getCompanyContactUserScope(
+  userDetails,
+  tenantScope,
+  branchAlreadyScoped = false
+) {
+  if (tenantScope.isPlatformSuperAdmin) return {};
+  if (tenantScope.isBranchScoped && !tenantScope.accessibleBranchIDs.length) {
+    return { where: { userMasterID: [] } };
+  }
+  if (tenantScope.isBranchScoped && branchAlreadyScoped) return {};
+  return accessibleUsers(userDetails);
+}
+
 const EmployeeFoodAllowancePolicy = require('../models/employeeFoodAllowancePolicy');
 const FoodAllowancePolicy = require('../models/foodAllowancePolicy');
 const EmployeeAttendanceBonusPolicy = require('../models/empattandancebonuspolicy');
@@ -162,6 +281,10 @@ const Corporation = require('../models/corporation');
 const { Translate } = require('@google-cloud/translate').v2;
 
 exports.postAddCompanyContact = async (req, res, next) => {
+  if (respondIfPlatformSuperAdminCreation(req, res)) {
+    return;
+  }
+
   const transaction = await sequelize.transaction();
   try {
     const salt = await bcrypt.genSalt(10);
@@ -185,7 +308,6 @@ exports.postAddCompanyContact = async (req, res, next) => {
       applicableDatedepartment,
       designationID,
       applicableDatedesignation,
-      roleMasterID,
       dob1,
       joiningDate,
       biometricCode,
@@ -193,7 +315,6 @@ exports.postAddCompanyContact = async (req, res, next) => {
       overtime,
       preboardingID,
       otherContactNumber,
-      admin,
       attendanceFrom,
       employeeType,
       joiningDocumentData,
@@ -269,7 +390,7 @@ exports.postAddCompanyContact = async (req, res, next) => {
         },
       });
 
-      if (totalCompanyUser >= companySubscription.totalUser) {
+      if (isLimitExceeded(totalCompanyUser, companySubscription.totalUser)) {
         return res.json({
           status: 401,
           message:
@@ -280,6 +401,24 @@ exports.postAddCompanyContact = async (req, res, next) => {
       return res.json({
         status: 401,
         message: message.usermessage.usersubscribeplan,
+      });
+    }
+
+    const employeeRole = await RoleMaster.findOne({
+      where: {
+        companyMasterID,
+        roleName: 'Employee',
+        companyAccessType: companyAccessType.OWN_COMPANY,
+        status: 1,
+      },
+      transaction,
+    });
+    if (!employeeRole) {
+      await transaction.rollback();
+      return res.status(409).json({
+        status: 409,
+        message:
+          'An active own-company Employee role does not exist for this company.',
       });
     }
 
@@ -394,7 +533,7 @@ exports.postAddCompanyContact = async (req, res, next) => {
           companyMasterId,
           password: password,
           email: email,
-          admin: admin ? admin : 0,
+          admin: 0,
           status: '1',
           resetpassword: resetpassword,
           preboardingID,
@@ -460,17 +599,15 @@ exports.postAddCompanyContact = async (req, res, next) => {
           )
         );
       }
-      if (roleMasterID) {
-        createQueryArray.push(
-          UserRole.create(
-            {
-              userMasterID: createdUserData.userMasterID,
-              roleMasterID,
-            },
-            { user: req.userDetails, transaction }
-          )
-        );
-      }
+      createQueryArray.push(
+        UserRole.create(
+          {
+            userMasterID: createdUserData.userMasterID,
+            roleMasterID: employeeRole.roleMasterID,
+          },
+          { user: req.userDetails, transaction }
+        )
+      );
 
       if (
         dob1 ||
@@ -633,7 +770,10 @@ exports.getAllcompanycontact = async (req, res, next) => {
 exports.getCompanyContactId = async (req, res, next) => {
   try {
     let get_one_data = await UserMaster.findOne({
-      where: { userMasterID: req.params.id, status: ['0', '1'] },
+      where: {
+        userMasterID: req.params.userMasterID,
+        status: ['0', '1'],
+      },
       include: [{ model: companyMaster }],
       raw: true,
     });
@@ -641,7 +781,7 @@ exports.getCompanyContactId = async (req, res, next) => {
     const userRights = await UserRole.findOne({
       raw: true,
       where: {
-        userMasterID: req.params.id,
+        userMasterID: req.params.userMasterID,
         roleMasterID: { [Sequelize.Op.ne]: null },
       },
       include: [{ model: RoleMaster }],
@@ -1343,7 +1483,7 @@ exports.postCheckUser = async (req, res, next) => {
     });
     check_tracking.setDataValue('totalCount', totalcount);
 
-    if (totalcount >= check_tracking.totalUser) {
+    if (isLimitExceeded(totalcount, check_tracking.totalUser)) {
       check_tracking.setDataValue('exceed', true);
       res.status(200).json({
         status: 200,
@@ -7593,17 +7733,34 @@ exports.exportuserExcel = async (req, res, next) => {
       divisionId,
       workingAreaId,
     } = req.body;
-    let companyid = companyMasterID;
     let date = asiaKolkataDateTime(new Date()).slice(0, 10);
     let yearmonth = date.slice(0, 4) + date.slice(5, 7);
     const finaldata = [];
+
+    const tenantScope = getCompanyContactTenantScope(
+      req.userDetails,
+      companyMasterID
+    );
+    if (!tenantScope) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const branchScope = getCompanyContactBranchScope(
+      tenantScope,
+      branchMasterID
+    );
+    if (!branchScope.allowed) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    branchMasterID = branchScope.branchMasterIDs;
 
     const condition = {};
     if (+status == 1) condition.status = 1;
     else if (status == '0') condition.status = 0;
     else condition.status = 1;
 
-    if (companyid) condition.companyMasterId = companyid;
+    if (tenantScope.companyMasterIDs) {
+      condition.companyMasterId = tenantScope.companyMasterIDs;
+    }
 
     if (searchQuery)
       condition[Sequelize.Op.or] = [
@@ -7650,15 +7807,6 @@ exports.exportuserExcel = async (req, res, next) => {
         ],
       },
     ];
-
-    if (req.userDetails && req.userDetails.role) {
-      if (
-        req.userDetails.role.roleType == roleType.BRANCH_WISE &&
-        (!branchMasterID ||
-          (Array.isArray(branchMasterID) && !branchMasterID.length))
-      )
-        branchMasterID = req.userDetails.accessibleBranches;
-    }
 
     includedModels.push(
       // Employee Branch
@@ -8517,17 +8665,35 @@ exports.exportUsersAllData = async (req, res, next) => {
       showpfbankIFSC,
       showesicEndMonth,
     } = req.body;
-    let companyid = companyMasterID;
     let date = asiaKolkataDateTime(new Date()).slice(0, 10);
     let yearmonth = date.slice(0, 4) + date.slice(5, 7);
     const finaldata = [];
+
+    const tenantScope = getCompanyContactTenantScope(
+      req.userDetails,
+      companyMasterID
+    );
+    if (!tenantScope) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const branchScope = getCompanyContactBranchScope(
+      tenantScope,
+      branchMasterID
+    );
+    if (!branchScope.allowed) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    branchMasterID = branchScope.branchMasterIDs;
+    const companyid = tenantScope.companyMasterIDs || undefined;
 
     const condition = {};
     if (+status == 1) condition.status = 1;
     else if (status == '0') condition.status = 0;
     else condition.status = 1;
 
-    if (companyid) condition.companyMasterId = companyid;
+    if (tenantScope.companyMasterIDs) {
+      condition.companyMasterId = tenantScope.companyMasterIDs;
+    }
 
     if (searchQuery)
       condition[Sequelize.Op.or] = [
@@ -8578,15 +8744,6 @@ exports.exportUsersAllData = async (req, res, next) => {
         ],
       },
     ];
-
-    if (req.userDetails && req.userDetails.role) {
-      if (
-        req.userDetails.role.roleType == roleType.BRANCH_WISE &&
-        (!branchMasterID ||
-          (Array.isArray(branchMasterID) && !branchMasterID.length))
-      )
-        branchMasterID = req.userDetails.accessibleBranches;
-    }
 
     includedModels.push(
       // Employee Branch
@@ -9911,6 +10068,14 @@ exports.ExportAuthorizationDetails = async (req, res, next) => {
         status: 401,
         message: 'companyMasterID is required field!',
       });
+    const companyID = Number(companyMasterID);
+    const tenantScope = getCompanyContactTenantScope(
+      req.userDetails,
+      companyID
+    );
+    if (!Number.isSafeInteger(companyID) || !tenantScope) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
 
     const { rows: allUser } = await EmployeeJoiningDetails.findAndCountAll({
       raw: true,
@@ -9934,14 +10099,14 @@ exports.ExportAuthorizationDetails = async (req, res, next) => {
             ],
           },
         ],
-        '$userMaster.companyMasterId$': companyMasterID,
+        '$userMaster.companyMasterId$': companyID,
         '$userMaster.status$': [0, 1],
       },
       include: [
         {
           model: UserMaster,
           required: true,
-          ...accessibleUsers(req.userDetails),
+          ...getCompanyContactUserScope(req.userDetails, tenantScope),
         },
       ],
       order: [[{ model: UserMaster }, 'displayName', 'ASC']],
@@ -9953,15 +10118,29 @@ exports.ExportAuthorizationDetails = async (req, res, next) => {
     // const allCompanyIDs = [+companyMasterID];
     // if (companyData && companyData.parentCompanyMasterID) allCompanyIDs.push(+companyData.parentCompanyMasterID)
 
-    const allCompanyIDs = [+companyMasterID];
+    const allCompanyIDs = [companyID];
     const get_All_Company = await companyMaster.findAll({
-      where: { parentCompanyMasterID: companyMasterID, status: 1 },
+      where: { parentCompanyMasterID: companyID, status: 1 },
     });
     for (var i = 0; i < get_All_Company.length; i++)
       allCompanyIDs.push(+get_All_Company[i].companyMasterID);
 
+    const permittedCompanyIDs = tenantScope.isPlatformSuperAdmin
+      ? allCompanyIDs
+      : allCompanyIDs.filter((id) =>
+          tenantScope.accessibleCompanyIDs.includes(Number(id))
+        );
+    const scopedUserQuery = getCompanyContactUserScope(
+      req.userDetails,
+      tenantScope
+    );
     const allUsers = await UserMaster.findAll({
-      where: { companyMasterId: allCompanyIDs, status: 1 },
+      where: {
+        ...scopedUserQuery.where,
+        companyMasterId: permittedCompanyIDs,
+        status: 1,
+      },
+      ...(scopedUserQuery.include && { include: scopedUserQuery.include }),
       raw: true,
       attributes: ['userMasterID', 'userNumber'],
     });
@@ -15098,7 +15277,7 @@ exports.getProfilePercentage = async (req, res, next) => {
       { field: 'authorizationDetails', tabName: 'AUTHORIZATION' },
     ];
 
-    if (getSubscriptionPlanData.productMasterID != 9) {
+    if (hasSalaryFeatures(getSubscriptionPlanData.productMasterID)) {
       fieldsToCheck.push({
         field: 'employeeSalaryPolicies',
         tabName: 'SALARY POLICY',
@@ -15461,6 +15640,22 @@ exports.ExportAuthorizationDetailsNEW = async (req, res, next) => {
         status: 401,
         message: 'companyMasterID is required field!',
       });
+    const companyID = Number(companyMasterID);
+    const tenantScope = getCompanyContactTenantScope(
+      req.userDetails,
+      companyID
+    );
+    if (!Number.isSafeInteger(companyID) || !tenantScope) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const branchScope = getCompanyContactBranchScope(
+      tenantScope,
+      branchMasterID
+    );
+    if (!branchScope.allowed) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const authorizedBranchIDs = branchScope.branchMasterIDs;
 
     const [allUserJoiningDetails, currCompany] = await Promise.all([
       // allUserJoiningDetails
@@ -15488,14 +15683,18 @@ exports.ExportAuthorizationDetailsNEW = async (req, res, next) => {
               ],
             },
           ],
-          '$userMaster.companyMasterId$': companyMasterID,
+          '$userMaster.companyMasterId$': companyID,
           '$userMaster.status$': 1,
         },
         include: [
           {
             model: UserMaster,
             required: true,
-            ...accessibleUsers(req.userDetails),
+            ...getCompanyContactUserScope(
+              req.userDetails,
+              tenantScope,
+              true
+            ),
             include: [
               {
                 required: false,
@@ -15540,10 +15739,12 @@ exports.ExportAuthorizationDetailsNEW = async (req, res, next) => {
                 ],
               },
               {
-                required: branchMasterID ? true : false,
+                required: authorizedBranchIDs ? true : false,
                 model: EmployeeBranch,
                 where: {
-                  ...(branchMasterID && { branchID: branchMasterID }),
+                  ...(authorizedBranchIDs && {
+                    branchID: authorizedBranchIDs,
+                  }),
                   status: 1,
                   applicableDate: { [Sequelize.Op.lte]: new Date(filterDate) },
                   [Sequelize.Op.or]: [
@@ -15567,7 +15768,7 @@ exports.ExportAuthorizationDetailsNEW = async (req, res, next) => {
       }),
 
       companyMasters.findOne({
-        where: { companyMasterID: companyMasterID, status: 1 },
+        where: { companyMasterID: companyID, status: 1 },
         attributes: [
           'companyMasterID',
           'parentCompanyMasterID',
@@ -15595,7 +15796,7 @@ exports.ExportAuthorizationDetailsNEW = async (req, res, next) => {
         raw: true,
         where: {
           [Sequelize.Op.or]: [
-            { companyMasterID: +companyMasterID },
+            { companyMasterID: companyID },
             { parentCompanyMasterID: +companyMasterID },
           ],
           status: 1,
@@ -15610,9 +15811,13 @@ exports.ExportAuthorizationDetailsNEW = async (req, res, next) => {
     if (currCompany.fileUploadType == FileUploadType.EMPLOYEE_CODE)
       fileUploadType = 'employeeCode';
 
-    const allParentChidCompanyIDs = getAllParentChidCompany.map(
-      (e) => e.companyMasterID
-    );
+    const allParentChidCompanyIDs = getAllParentChidCompany
+      .map((e) => Number(e.companyMasterID))
+      .filter(
+        (id) =>
+          tenantScope.isPlatformSuperAdmin ||
+          tenantScope.accessibleCompanyIDs.includes(id)
+      );
 
     const [allUsers, allAuthDetails, AuthorizationCriteriaMasterData] =
       await Promise.all([
@@ -15635,6 +15840,9 @@ exports.ExportAuthorizationDetailsNEW = async (req, res, next) => {
               model: EmployeeBranch,
               where: {
                 status: 1,
+                ...(tenantScope.isBranchScoped && {
+                  branchID: authorizedBranchIDs,
+                }),
                 applicableDate: {
                   [Sequelize.Op.lte]: new Date(filterDate),
                 },
@@ -15647,7 +15855,7 @@ exports.ExportAuthorizationDetailsNEW = async (req, res, next) => {
                   { endDate: { [Sequelize.Op.eq]: null } },
                 ],
               },
-              required: false,
+              required: tenantScope.isBranchScoped,
               attributes: ['branchID'],
               include: [
                 {
@@ -16571,7 +16779,7 @@ exports.validatUploadAuthorizationDetails = async (req, res, next) => {
                     ],
                   },
                   {
-                    required: branchMasterID ? true : false,
+                    required: authorizedBranchIDs ? true : false,
                     model: EmployeeBranch,
                     where: {
                       ...(branchMasterID && { branchID: branchMasterID }),
@@ -16607,7 +16815,7 @@ exports.validatUploadAuthorizationDetails = async (req, res, next) => {
             attributes: ['AuthorizationCriteriaID', 'AuthorizationCriteria'],
           }),
           companyMasters.findOne({
-            where: { companyMasterID: companyMasterID, status: 1 },
+            where: { companyMasterID: companyID, status: 1 },
             attributes: [
               'companyMasterID',
               'parentCompanyMasterID',
@@ -16636,7 +16844,7 @@ exports.validatUploadAuthorizationDetails = async (req, res, next) => {
           where: {
             [Sequelize.Op.or]: [
               { companyMasterID: +companyMasterID },
-              { parentCompanyMasterID: +companyMasterID },
+              { parentCompanyMasterID: companyID },
             ],
             status: 1,
           },
@@ -16647,9 +16855,13 @@ exports.validatUploadAuthorizationDetails = async (req, res, next) => {
       if (currCompany.fileUploadType == FileUploadType.EMPLOYEE_CODE)
         fileUploadType = 'employeeCode';
 
-      const allParentChidCompanyIDs = getAllParentChidCompany.map(
-        (e) => e.companyMasterID
-      );
+      const allParentChidCompanyIDs = getAllParentChidCompany
+        .map((e) => Number(e.companyMasterID))
+        .filter(
+          (id) =>
+            tenantScope.isPlatformSuperAdmin ||
+            tenantScope.accessibleCompanyIDs.includes(id)
+        );
 
       const allEmployees = await UserMaster.findAll({
         where: { companyMasterId: allParentChidCompanyIDs, status: 1 },
@@ -18219,7 +18431,7 @@ exports.addUpdateAuthorization = async (req, res, next) => {
 
 exports.getUserById = async (req, res, next) => {
   try {
-    const userMasterID = req.params.id;
+    const userMasterID = req.params.userMasterID;
 
     const currentDate = asiaKolkataDateTime(new Date()).slice(0, 10);
 
@@ -18356,7 +18568,7 @@ exports.getUserById = async (req, res, next) => {
 
 exports.bulkDownloadProfilePics = async (req, res, next) => {
   try {
-    const {
+    let {
       status,
       companyMasterID,
       branchMasterID,
@@ -18365,6 +18577,22 @@ exports.bulkDownloadProfilePics = async (req, res, next) => {
       divisionId,
       workingAreaId,
     } = req.body;
+
+    const tenantScope = getCompanyContactTenantScope(
+      req.userDetails,
+      companyMasterID
+    );
+    if (!tenantScope) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const branchScope = getCompanyContactBranchScope(
+      tenantScope,
+      branchMasterID
+    );
+    if (!branchScope.allowed) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    branchMasterID = branchScope.branchMasterIDs;
 
     const order = [['displayName', 'ASC']];
 
@@ -18513,11 +18741,9 @@ exports.bulkDownloadProfilePics = async (req, res, next) => {
     }
 
     const condition = {};
-    if (
-      companyMasterID &&
-      (!Array.isArray(companyMasterID) || companyMasterID.length)
-    )
-      condition.companyMasterId = companyMasterID;
+    if (tenantScope.companyMasterIDs) {
+      condition.companyMasterId = tenantScope.companyMasterIDs;
+    }
     condition.status = status ? status : 1;
     condition.photo = {
       [Sequelize.Op.and]: [

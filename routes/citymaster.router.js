@@ -8,6 +8,7 @@ const path = require('path');
 const fs = require('fs');
 
 const { verifyToken } = require('../middleware/tokenverify');
+const requirePlatformSuperAdmin = require('../middleware/requirePlatformSuperAdmin');
 
 router.use(bodyParser.json());
 
@@ -27,24 +28,37 @@ let upload = multer({
   limits: { fileSize: 1024 * 1024 * 1024 * 1024 },
 });
 
-router.post('/v1/add', verifyToken, cityMasterController.postAddCity); // save data
+router.post(
+  '/v1/add',
+  verifyToken,
+  requirePlatformSuperAdmin,
+  cityMasterController.postAddCity
+); // save data
 router.post(
   '/v1/addfile',
   verifyToken,
+  requirePlatformSuperAdmin,
   upload.single('file'),
   cityMasterController.postImportData
 ); // save data
 router.post('/v1/getalldata', cityMasterController.getAllCityData); //get all city data
 router.get('/v1/getbyid/:id', cityMasterController.getCityById); //get by id
-router.post('/v1/updatebyid', verifyToken, cityMasterController.postUpdateCity); //update city data
+router.post(
+  '/v1/updatebyid',
+  verifyToken,
+  requirePlatformSuperAdmin,
+  cityMasterController.postUpdateCity
+); //update city data
 router.post(
   '/v1/deletebyid',
   verifyToken,
+  requirePlatformSuperAdmin,
   cityMasterController.postDeleteCityById
 ); //delete by id
 router.post(
   '/v1/statuschanges',
   verifyToken,
+  requirePlatformSuperAdmin,
   cityMasterController.poststatuschange
 ); //status change
 router.get(
@@ -54,6 +68,8 @@ router.get(
 
 router.post(
   '/v1/uploadExcel',
+  verifyToken,
+  requirePlatformSuperAdmin,
   upload.single('file'),
   cityMasterController.uploadExcel
 );

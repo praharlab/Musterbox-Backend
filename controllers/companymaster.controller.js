@@ -712,7 +712,7 @@ exports.postAddCompany = async (req, res, next) => {
               {
                 roleName: 'Admin',
                 roleType: 'companyWise',
-                companyAccessType: 'ownPlusChildCompany',
+                companyAccessType: 'ownCompany',
                 companyMasterID: insert_db_status.companyMasterID,
                 createBy,
                 createByIp,
@@ -761,7 +761,7 @@ exports.postAddCompany = async (req, res, next) => {
               {
                 roleName: 'Employee',
                 roleType: 'companyWise',
-                companyAccessType: 'ownPlusChildCompany',
+                companyAccessType: 'ownCompany',
                 companyMasterID: insert_db_status.companyMasterID,
                 createBy,
                 createByIp,

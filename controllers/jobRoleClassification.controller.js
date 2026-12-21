@@ -6,6 +6,7 @@ const sequelize = require('../config/database');
 const { generateExcel } = require('../utils/exportData');
 
 const moment = require('moment');
+const { getJobCompanyWhere } = require('../utils/jobTenantScope');
 
 // add api
 exports.addJobRoleClassification = async (req, res, next) => {
@@ -16,12 +17,44 @@ exports.addJobRoleClassification = async (req, res, next) => {
       jobRoleClassificationName,
       jobRoleClassificationDescription,
     } = req.body;
+    if (
+      !Number.isInteger(Number(companyMasterID)) ||
+      Number(companyMasterID) < 1
+    ) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: 'A valid company is required.',
+      });
+    }
+
+    const companyWhere = getJobCompanyWhere(req.userDetails, {
+      companyMasterID: Number(companyMasterID),
+    });
+    if (!companyWhere) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const company = await CompanyMaster.findOne({
+      where: companyWhere,
+      transaction,
+      attributes: ['companyMasterID'],
+    });
+    if (!company) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
 
     const jobRoleData = await JobRoleClassification.findOne({
       where: {
-        companyMasterID,
-        status: [1],
-        jobRoleClassificationName: jobRoleClassificationName,
+        [Sequelize.Op.and]: [
+          companyWhere,
+          {
+            companyMasterID,
+            status: [1],
+            jobRoleClassificationName,
+          },
+        ],
       },
       transaction,
     });
@@ -42,8 +75,7 @@ exports.addJobRoleClassification = async (req, res, next) => {
         jobRoleClassificationName,
         jobRoleClassificationDescription,
       },
-      { user: req.userDetails },
-      { transaction }
+      { user: req.userDetails, transaction }
     );
     await transaction.commit();
     return res.status(200).json({
@@ -68,7 +100,7 @@ exports.listJobRoleClassification = async (req, res, next) => {
       paginationQuery.limit = limit;
     }
 
-    condition.companyMasterID = companyMasterID;
+    if (companyMasterID) condition.companyMasterID = companyMasterID;
     if (searchQuery) {
       condition[Sequelize.Op.or] = [
         {
@@ -85,9 +117,14 @@ exports.listJobRoleClassification = async (req, res, next) => {
     }
 
     // Fetch job role classifications with count
+    const scopedWhere = getJobCompanyWhere(req.userDetails, condition);
+    if (!scopedWhere) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
     const { rows: jobRoleClassificationData, count } =
       await JobRoleClassification.findAndCountAll({
-        where: condition,
+        where: scopedWhere,
         ...paginationQuery,
         include: [
           {
@@ -130,11 +167,15 @@ exports.listJobRoleClassification = async (req, res, next) => {
 exports.getJobRoleClassificationByID = async (req, res, next) => {
   try {
     let { jobRoleClassificationID } = req.query;
+    const scopedWhere = getJobCompanyWhere(req.userDetails, {
+      jobRoleClassificationID,
+      status: 1,
+    });
+    if (!scopedWhere) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
     const jobRoleClassificationData = await JobRoleClassification.findOne({
-      where: {
-        jobRoleClassificationID,
-        status: 1,
-      },
+      where: scopedWhere,
       include: [
         {
           model: CompanyMaster,
@@ -164,13 +205,19 @@ exports.editJobRoleClassificationByID = async (req, res, next) => {
   try {
     let {
       jobRoleClassificationID,
-      companyMasterID,
       jobRoleClassificationName,
       jobRoleClassificationDescription,
     } = req.body;
+    const scopedWhere = getJobCompanyWhere(req.userDetails, {
+      jobRoleClassificationID,
+    });
+    if (!scopedWhere) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
 
     const existingRecord = await JobRoleClassification.findOne({
-      where: { jobRoleClassificationID },
+      where: scopedWhere,
       transaction,
     });
 
@@ -187,7 +234,7 @@ exports.editJobRoleClassificationByID = async (req, res, next) => {
           [Sequelize.Op.ne]: jobRoleClassificationID,
         },
         jobRoleClassificationName: jobRoleClassificationName,
-        companyMasterID,
+        companyMasterID: existingRecord.companyMasterID,
       },
       transaction,
     });
@@ -207,13 +254,9 @@ exports.editJobRoleClassificationByID = async (req, res, next) => {
         jobRoleClassificationDescription,
       },
       {
-        where: { jobRoleClassificationID: jobRoleClassificationID },
-      },
-      {
-        user: req.userDetails,
-      },
-      {
+        where: scopedWhere,
         transaction,
+        user: req.userDetails,
       }
     );
 
@@ -232,10 +275,18 @@ exports.deleteJobRoleClassificationByID = async (req, res, next) => {
   const transaction = await sequelize.transaction();
   try {
     const { jobRoleClassificationID } = req.body;
+    const scopedWhere = getJobCompanyWhere(req.userDetails, {
+      jobRoleClassificationID,
+    });
+    if (!scopedWhere) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
 
-    const findData = await JobRoleClassification.findByPk(
-      jobRoleClassificationID
-    );
+    const findData = await JobRoleClassification.findOne({
+      where: scopedWhere,
+      transaction,
+    });
 
     if (!findData) {
       await transaction.rollback();

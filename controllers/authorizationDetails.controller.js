@@ -1828,6 +1828,7 @@ exports.getAuthorizationDetailsById = async (req, res, next) => {
     let get_one_data = await AuthorizationDetails.findOne({
       where: {
         AuthorizationDetailsId: req.params.id,
+        companyMasterID: req.userDetails.companyMasterId,
         status: {
           [Sequelize.Op.in]: [0, 1],
         },
@@ -1894,11 +1895,14 @@ exports.postUpdateAuthorizationDetails = async (req, res, next) => {
           SequenceNo,
           RequiredAuthorizationMessage,
           companyMasterID,
-          updateBy: req.body.createBy,
-          updateByIp: req.body.createByIp,
+          updateBy: req.userDetails.userMasterId,
+          updateByIp: req.userDetails.userIpAddress,
         },
         {
-          where: { AuthorizationDetailsId: AuthorizationDetailsId },
+          where: {
+            AuthorizationDetailsId: AuthorizationDetailsId,
+            companyMasterID: req.userDetails.companyMasterId,
+          },
           transaction: t,
         }
       );
@@ -1907,6 +1911,7 @@ exports.postUpdateAuthorizationDetails = async (req, res, next) => {
         where: {
           // userMasterID: userMasterID[i],
           AuthorizationDetailsId: AuthorizationDetailsId,
+          companyMasterID: req.userDetails.companyMasterId,
           // AuthorizationMasterID,
           status: 1,
         },
@@ -3542,6 +3547,7 @@ exports.poststatuschange = async (req, res, next) => {
           {
             where: {
               AuthorizationDetailsId: AuthorizationDetailsId,
+              companyMasterID: req.userDetails.companyMasterId,
               status: ['1', '0'],
             },
             transaction: t,
@@ -3555,6 +3561,7 @@ exports.poststatuschange = async (req, res, next) => {
           {
             where: {
               AuthorizationDetailsId: AuthorizationDetailsId,
+              companyMasterID: req.userDetails.companyMasterId,
               status: ['1', '0'],
             },
             transaction: t,
@@ -3591,15 +3598,23 @@ exports.postDeleteAuthorizationDetailsById = async (req, res, next) => {
     //         bankMasterID: bankMasterID
     //     }
     // });
+    let missingAuthorizationDetails = false;
     let result = await sequelize.transaction(async (t) => {
       let auth_details = await AuthorizationDetails.findOne({
         where: {
           AuthorizationDetailsId: AuthorizationDetailsId,
+          companyMasterID: req.userDetails.companyMasterId,
           status: [0, 1],
         },
       });
 
+      if (!auth_details) {
+        missingAuthorizationDetails = true;
+        return;
+      }
+
       let userMasterID = auth_details.userMasterID;
+      AuthMasterID = auth_details.AuthorizationMasterID;
 
       //-------------------------------- for Leave---------
 
@@ -4046,11 +4061,20 @@ exports.postDeleteAuthorizationDetailsById = async (req, res, next) => {
           updateByIp: updateByIp,
         },
         {
-          where: { AuthorizationDetailsId: AuthorizationDetailsId },
+          where: {
+            AuthorizationDetailsId: AuthorizationDetailsId,
+            companyMasterID: req.userDetails.companyMasterId,
+          },
           transaction: t,
         }
       );
     });
+    if (missingAuthorizationDetails) {
+      return res.status(404).json({
+        status: 404,
+        message: message.usermessage.deletedrecord,
+      });
+    }
     return res.status(200).json({
       status: 200,
       message: message.usermessage.authorizationCriteriaMasterDelete,
@@ -4259,6 +4283,7 @@ exports.replaceAuth = async (req, res, next) => {
           };
           let authDetailsCount = await AuthorizationDetails.count({
             where: {
+              companyMasterID: req.userDetails.companyMasterId,
               AuthorizationMasterID: authMaster[i].authorizationMasterID,
               AuthorizedByUserMasterId: { [Sequelize.Op.contains]: [findID] },
               status: 1,
@@ -4276,6 +4301,7 @@ exports.replaceAuth = async (req, res, next) => {
             },
             {
               where: {
+                companyMasterID: req.userDetails.companyMasterId,
                 AuthorizationMasterID: authMaster[i].authorizationMasterID,
                 AuthorizedByUserMasterId: { [Sequelize.Op.contains]: [findID] },
                 status: 1,
@@ -4563,6 +4589,7 @@ exports.getAuthorizationDetailsByAuthorizedByUserMasterId = async (
       condition.AuthorizedByUserMasterId = {
         [Sequelize.Op.contains]: [userMasterID],
       };
+    condition.companyMasterID = req.userDetails.companyMasterId;
     if (AuthorizationMasterID)
       condition.AuthorizationMasterID = AuthorizationMasterID;
     if (searchQuery) {
@@ -4699,6 +4726,7 @@ exports.deleteAuth = async (req, res, next) => {
     let { AuthorizedByUserMasterId, AuthorizationMasterID } = await req.body;
     const authDetails = await AuthorizationDetails.findAll({
       where: {
+        companyMasterID: req.userDetails.companyMasterId,
         AuthorizedByUserMasterId: {
           [Sequelize.Op.contains]: [AuthorizedByUserMasterId],
         },

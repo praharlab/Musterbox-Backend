@@ -47,6 +47,7 @@ exports.postadd = async (req, res, next) => {
 exports.listdata = async (req, res, next) => {
   try {
     let { page, limit, searchQuery } = await req.body;
+    const isPlatformSuperAdmin = Number(req.userDetails?.admin) === 2;
 
     const condition = {};
 
@@ -64,9 +65,18 @@ exports.listdata = async (req, res, next) => {
     {
     }
 
+    const where = isPlatformSuperAdmin ? { ...condition, status: 1 } : condition;
     const { rows, count } = await companyServiceStatus.findAndCountAll({
       raw: true,
-      where: condition,
+      where,
+      ...(isPlatformSuperAdmin && {
+        attributes: [
+          'CompanyServiceStatusID',
+          'CompanyServiceStatusName',
+          'status',
+          'colorCode',
+        ],
+      }),
       ...paginationQuery,
       order: [['createdAt', 'ASC']],
     });

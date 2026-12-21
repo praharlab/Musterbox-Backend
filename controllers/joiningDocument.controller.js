@@ -637,6 +637,15 @@ exports.expiryJoiningCron = async (req, res, next) => {
         [Sequelize.Op.eq]: oneMonthLaterDate,
       },
     };
+    const accessibleCompanies =
+      req.userDetails && req.userDetails.accessibleCompanies;
+    if (!Array.isArray(accessibleCompanies) || !accessibleCompanies.length) {
+      return res.status(403).json({
+        status: 403,
+        message: "Authorization Denied!",
+      });
+    }
+    condition["$userMaster.companyMasterId$"] = accessibleCompanies;
 
     const order = [["expiryDate", "ASC"]];
     const joiningDocuments = await JoiningDocument.findAll({

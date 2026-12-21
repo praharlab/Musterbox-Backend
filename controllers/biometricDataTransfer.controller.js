@@ -1,15 +1,72 @@
 const WebSocket = require('ws');
+const BiometricIntegration = require('../models/biometricIntegration');
 
-exports.addDataToBiometric = (req, res) => {
-  console.log(
-    '********************************************************************************************************'
-  );
+exports.addDataToBiometric = async (req, res, next) => {
+  if (![2, 3, 4].includes(Number(req.userDetails.admin))) {
+    return res.status(403).send({ error: 'Authorization Denied!' });
+  }
+
   const users = req.body;
 
-  if (!Array.isArray(users)) {
+  if (!Array.isArray(users) || users.length === 0) {
+    return res.status(400).send({
+      error: 'Request body should be a non-empty array of user objects',
+    });
+  }
+
+  const deviceUrl = process.env.BIOMETRIC_DEVICE_WS_URL;
+  let biometricDeviceUrl;
+  try {
+    biometricDeviceUrl = new URL(deviceUrl);
+  } catch (err) {
     return res
-      .status(400)
-      .send({ error: 'Request body should be an array of user objects' });
+      .status(503)
+      .send({ error: 'Biometric device service is not configured' });
+  }
+  if (
+    biometricDeviceUrl.protocol !== 'wss:' ||
+    biometricDeviceUrl.username ||
+    biometricDeviceUrl.password
+  ) {
+    return res
+      .status(503)
+      .send({ error: 'Biometric device service must use WSS' });
+  }
+
+  const accessibleCompanies =
+    req.userDetails.accessibleCompanies || [req.userDetails.companyMasterId];
+  let integrations;
+  try {
+    integrations = await BiometricIntegration.findAll({
+      where: { companyMasterID: accessibleCompanies, status: 1 },
+      attributes: ['biometricSerialNo'],
+      raw: true,
+    });
+  } catch (err) {
+    return next(err);
+  }
+  const accessibleSerialNumbers = new Set(
+    integrations.flatMap((integration) => integration.biometricSerialNo || [])
+  );
+
+  for (const user of users) {
+    const serialNumbers = Array.isArray(user && user.sn)
+      ? user.sn
+      : [user && user.sn];
+    if (
+      !user ||
+      typeof user !== 'object' ||
+      !user.UserName ||
+      !user.enrollid ||
+      serialNumbers.length === 0 ||
+      serialNumbers.some(
+        (serialNumber) =>
+          typeof serialNumber !== 'string' ||
+          !accessibleSerialNumbers.has(serialNumber)
+      )
+    ) {
+      return res.status(403).send({ error: 'Authorization Denied!' });
+    }
   }
 
   const results = [];
@@ -38,12 +95,8 @@ exports.addDataToBiometric = (req, res) => {
       sn = [sn]; // Convert single sn to array for uniform processing
     }
 
-    sn.forEach((serialNumber, snIndex) => {
-      console.log('sn number', serialNumber);
-      console.log('User name', UserName);
-      console.log('enroll id', enrollid);
-
-      const ws = new WebSocket('ws://103.240.90.80:7788');
+    sn.forEach((serialNumber) => {
+      const ws = new WebSocket(biometricDeviceUrl);
 
       ws.on('open', function open() {
         const message = {

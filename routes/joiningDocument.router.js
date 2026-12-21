@@ -1,62 +1,70 @@
 const express = require('express');
 const router = express.Router();
 const JoiningDocumentController = require('../controllers/joiningDocument.controller');
-const { uploadfile } = require('../middleware/upload');
-const { configureMulter, handleMulterErrors } = require('../middleware/multer');
-const path = require('path');
-
-const multerMiddleware = configureMulter(
-  path.join(__dirname, '../uploads/user/document/'),
-  1024 * 1024 * 10,
-  ['image/jpeg', 'image/png', 'image/jpg', 'application/pdf']
-);
+const {
+  uploadJoiningDocuments,
+  persistJoiningDocuments,
+  authorizeJoiningUser,
+  authorizeJoiningDocument,
+  authorizeExpiryJoiningDocument,
+  authorizeJoiningDocumentCron,
+} = require('../middleware/joiningDocumentSecurity');
 
 router.post(
   '/v1/addJoiningDocument',
-  multerMiddleware.array('attachment', 10),
-  handleMulterErrors,
+  uploadJoiningDocuments,
+  authorizeJoiningUser,
+  persistJoiningDocuments,
   JoiningDocumentController.addJoiningDocument
 );
 
 router.get(
   '/v1/getJoiningDocumentByUserMasterID',
+  authorizeJoiningUser,
   JoiningDocumentController.getJoiningDocumentByUserMasterID
 );
 router.post(
   '/v1/deleteJoiningDocument',
+  authorizeJoiningDocument,
   JoiningDocumentController.deleteJoiningDocument
 );
 router.get(
   '/v1/getJoiningDocumnetByID',
+  authorizeJoiningDocument,
   JoiningDocumentController.getJoiningDocumnetByID
 );
 
 router.post(
   '/v1/editJoiningDocument',
-  multerMiddleware.array('attachment', 10),
-  handleMulterErrors,
+  uploadJoiningDocuments,
+  authorizeJoiningDocument,
+  persistJoiningDocuments,
   JoiningDocumentController.editJoiningDocument
 );
 
 router.post(
   '/v1/renewJoiningDocument',
-  multerMiddleware.array('attachment', 10),
-  handleMulterErrors,
+  uploadJoiningDocuments,
+  authorizeJoiningDocument,
+  persistJoiningDocuments,
   JoiningDocumentController.renewJoiningDocument
 );
 
 router.get(
   '/v1/getJoiningDocumnetHistroyByID',
+  authorizeJoiningUser,
   JoiningDocumentController.getJoiningDocumnetHistoryByID
 );
 
 router.post(
   '/v1/expiryJoiningDocument',
+  authorizeExpiryJoiningDocument,
   JoiningDocumentController.expiryJoiningDocument
 );
 
 router.get(
   '/v1/expiryJoiningDocumentCron',
+  authorizeJoiningDocumentCron,
   JoiningDocumentController.expiryJoiningCron
 );
 

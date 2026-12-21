@@ -21,9 +21,94 @@ const { sendApplicationNotification } = require('../utils/sendNotification');
 const {
   findCompanyNotificationPolicy,
 } = require('../utils/commonUtilFunctions');
-const { mailTemplateTypes, InterViewTypeENUM, Nationality } = require('../utils/dbUtils');
+const {
+  mailTemplateTypes,
+  InterViewTypeENUM,
+  Nationality,
+  roleType,
+} = require('../utils/dbUtils');
 const { getJobMailtemplate } = require('../utils/mailTemplate');
 const UserInbox = require('../models/UserInbox');
+const { getJobTenantWhere } = require('../utils/jobTenantScope');
+const {
+  buildPublicJobApplicationData,
+  isPublicJobPostingOpen,
+} = require('../utils/publicJobApplication');
+
+function hasValue(value) {
+  return value !== undefined && value !== null;
+}
+
+function isValidPositiveID(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0;
+  }
+  return (
+    typeof value === 'string' &&
+    /^\d+$/.test(value) &&
+    Number.isSafeInteger(Number(value)) &&
+    Number(value) > 0
+  );
+}
+
+async function removeUploadedResume(file) {
+  if (!file || !file.filename) return;
+
+  try {
+    await fs.promises.unlink(
+      path.join(__dirname, '../uploads/job', file.filename)
+    );
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+async function jobPostingRelationshipsAreValid(jobPosting, transaction) {
+  if (
+    !isValidPositiveID(jobPosting.companyMasterID) ||
+    !isValidPositiveID(jobPosting.branchMasterID)
+  ) {
+    return false;
+  }
+
+  const branch = await BranchMaster.findOne({
+    where: {
+      branchMasterID: jobPosting.branchMasterID,
+      companyMasterID: jobPosting.companyMasterID,
+      status: 1,
+    },
+    transaction,
+  });
+  if (!branch) return false;
+
+  if (hasValue(jobPosting.departmentId)) {
+    if (!isValidPositiveID(jobPosting.departmentId)) return false;
+    const department = await Department.findOne({
+      where: {
+        departmentId: jobPosting.departmentId,
+        companyMasterID: jobPosting.companyMasterID,
+        status: 1,
+      },
+      transaction,
+    });
+    if (!department) return false;
+  }
+
+  if (hasValue(jobPosting.designationId)) {
+    if (!isValidPositiveID(jobPosting.designationId)) return false;
+    const designation = await Designation.findOne({
+      where: {
+        designationId: jobPosting.designationId,
+        companyMasterID: jobPosting.companyMasterID,
+        status: 1,
+      },
+      transaction,
+    });
+    if (!designation) return false;
+  }
+
+  return true;
+}
 
 exports.addJobApplication = async (req, res, next) => {
   const transaction = await sequelize.transaction();
@@ -34,74 +119,101 @@ exports.addJobApplication = async (req, res, next) => {
       lastName,
       userNumber,
       email,
-      companyMasterID,
-      branchMasterID,
-      departmentId,
-      designationId,
       jobPostingID,
-      resumeAttachment,
       candidateComment,
       userNumberCountryMasterID,
       employeeType,
       nationality,
-    } = await req.body;
-    const condition = {
-      jobPostingID: jobPostingID,
-      [Sequelize.Op.or]: [
-        { email: { [Sequelize.Op.iLike]: '%' + email + '%' } },
-        { userNumber: userNumber },
-      ],
-    };
-    const alreadyApplied = await JobApplication.findOne(
-      {
-        where: condition,
-      },
-      { transaction }
-    );
-    if (alreadyApplied) {
-      const filePath = path.join(
-        __dirname,
-        `../uploads/job/${req.file.filename}`
-      );
+    } = req.body;
 
-      fs.unlink(filePath, function (err) {
-        if (err) {
-          console.log(err);
-        }
+    if (!jobPostingID) {
+      await removeUploadedResume(req.file);
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: 'Job posting ID is required.',
       });
+    }
+
+    const jobPosting = await JobPosting.findOne({
+      where: { jobPostingID, status: 1 },
+      transaction,
+    });
+    if (
+      !isPublicJobPostingOpen(jobPosting) ||
+      !jobPosting.companyMasterID ||
+      !jobPosting.branchMasterID ||
+      !(await jobPostingRelationshipsAreValid(jobPosting, transaction))
+    ) {
+      await removeUploadedResume(req.file);
+      await transaction.rollback();
+      return res.status(404).json({
+        status: 404,
+        message: 'Job posting is unavailable.',
+      });
+    }
+
+    const normalizedEmail =
+      typeof email === 'string' && email.trim() ? email.trim() : null;
+    const normalizedUserNumber =
+      userNumber !== null &&
+      userNumber !== undefined &&
+      String(userNumber).trim()
+        ? userNumber
+        : null;
+    if (!normalizedEmail && !normalizedUserNumber) {
+      await removeUploadedResume(req.file);
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: 'An email address or phone number is required.',
+      });
+    }
+
+    const duplicateCriteria = [];
+    if (normalizedEmail) {
+      duplicateCriteria.push(
+        Sequelize.where(
+          Sequelize.fn('LOWER', Sequelize.col('email')),
+          normalizedEmail.toLowerCase()
+        )
+      );
+    }
+    if (normalizedUserNumber) {
+      duplicateCriteria.push({ userNumber: normalizedUserNumber });
+    }
+    const alreadyApplied = await JobApplication.findOne({
+      where: {
+        jobPostingID: jobPosting.jobPostingID,
+        [Sequelize.Op.or]: duplicateCriteria,
+      },
+      transaction,
+    });
+    if (alreadyApplied) {
+      await removeUploadedResume(req.file);
       await transaction.rollback();
       return res.status(200).json({
         status: 200,
         message: 'You already Applied For this Job!!',
       });
     }
-    if (req.file) {
-      resumeAttachment = 'uploads/job/' + req.file.filename;
-    }
-    const findJob = await JobPosting.findOne(
-      {
-        where: { jobPostingID },
-      },
-      { transaction }
-    );
+    const candidateData = {
+      firstName,
+      middleName,
+      lastName,
+      userNumber: normalizedUserNumber,
+      email: normalizedEmail,
+      candidateComment,
+      userNumberCountryMasterID,
+      employeeType,
+      nationality,
+    };
     const createApplication = await JobApplication.create(
-      {
-        firstName,
-        middleName,
-        lastName,
-        userNumber,
-        email,
-        companyMasterID,
-        branchMasterID,
-        departmentId,
-        designationId,
-        jobPostingID,
-        resumeAttachment,
-        candidateComment,
-        userNumberCountryMasterID,
-        employeeType,
-        nationality,
-      },
+      buildPublicJobApplicationData(
+        candidateData,
+        jobPosting,
+        req.file ? 'uploads/job/' + req.file.filename : null
+      ),
       { transaction }
     );
     const userName = `${firstName} ${lastName}`;
@@ -113,14 +225,14 @@ exports.addJobApplication = async (req, res, next) => {
         message: `${userName} has applied for job at ${moment().format("DD/MM/YYYY HH:mm")}.`,
         assignedTo: null,
         assignedBy: null,
-        companyMasterID: findJob.companyMasterID
+        companyMasterID: jobPosting.companyMasterID
       },
       { transaction }
     );
 
 
     await sendApplicationNotification(
-      companyMasterID,
+      jobPosting.companyMasterID,
       userName,
       'JobApplication',
       'Job Application',
@@ -130,9 +242,9 @@ exports.addJobApplication = async (req, res, next) => {
 
     await sendJobApplicationMail(
       +createApplication.jobApplicationID,
-      +companyMasterID,
+      +jobPosting.companyMasterID,
       mailTemplateTypes.jobApplicationAcknowledgementMailTemplate,
-      email,
+      normalizedEmail,
       transaction
     );
     await transaction.commit();
@@ -142,7 +254,12 @@ exports.addJobApplication = async (req, res, next) => {
     });
   } catch (err) {
     await transaction.rollback();
-    next(err);
+    try {
+      await removeUploadedResume(req.file);
+    } catch (cleanupError) {
+      return next(cleanupError);
+    }
+    return next(err);
   }
 };
 
@@ -231,10 +348,14 @@ exports.listJobApplication = async (req, res, next) => {
         },
       ];
     }
+    const tenantWhere = getJobTenantWhere(req.userDetails, condition);
+    if (!tenantWhere) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
     const { rows: jobApplication, count } =
       await JobApplication.findAndCountAll({
         // raw: true,
-        where: condition,
+        where: tenantWhere,
         ...paginationQuery,
         include: [
           {
@@ -325,15 +446,36 @@ exports.listJobApplication = async (req, res, next) => {
 exports.getApplicationByID = async (req, res, next) => {
   try {
     let { jobApplicationID } = req.query;
+    if (!jobApplicationID) {
+      return res.status(400).json({
+        status: 400,
+        message: 'Job application ID is required.',
+      });
+    }
+    const tenantWhere = getJobTenantWhere(req.userDetails, {
+      jobApplicationID,
+      status: 1,
+    });
+    if (!tenantWhere) {
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+    const applicationScope = await JobApplication.findOne({
+      where: tenantWhere,
+      attributes: ['jobApplicationID', 'companyMasterID'],
+    });
+    if (!applicationScope || !hasValue(applicationScope.companyMasterID)) {
+      return res.status(200).json({ status: 200, data: null });
+    }
+
+    const companyID = applicationScope.companyMasterID;
     const jobApplicationData = await JobApplication.findOne({
-      where: {
-        jobApplicationID,
-        status: 1,
-      },
+      where: tenantWhere,
       include: [
         {
           model: companyMaster,
           attributes: ['companyMasterID', 'companyName'],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         {
           model: BranchMaster,
@@ -343,18 +485,34 @@ exports.getApplicationByID = async (req, res, next) => {
             'branchCode',
             'branchAddress',
           ],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         {
           model: Department,
           attributes: ['departmentId', 'departmentName'],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         {
           model: Designation,
           attributes: ['designationId', 'designationName'],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         {
           model: JobPosting,
-          // attributes: ['jobTitle', 'employmentType', 'jobLocation'],
+          attributes: [
+            'jobPostingID',
+            'jobTitle',
+            'employmentType',
+            'jobLocation',
+            'requirements',
+            'lastApplicableDate',
+            'jobRoleClassificationID',
+          ],
+          where: { companyMasterID: companyID },
+          required: false,
           include: [
             {
               model: JobRoleClassification,
@@ -375,6 +533,8 @@ exports.getApplicationByID = async (req, res, next) => {
             'branchCode',
             'branchAddress',
           ],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         {
           model: PreboardingMaster,
@@ -385,6 +545,8 @@ exports.getApplicationByID = async (req, res, next) => {
             'jobDescription',
             'companyMasterID',
           ],
+          where: { companyMasterID: companyID },
+          required: false,
         },
         { model: CountryMaster, attributes: ['countryName', 'countryCode'] },
       ],
@@ -395,78 +557,6 @@ exports.getApplicationByID = async (req, res, next) => {
   }
 };
 
-exports.getApplicationByIDOpen = async (req, res, next) => {
-  try {
-    let { jobApplicationID } = req.query;
-    const jobApplicationData = await JobApplication.findOne({
-      where: {
-        jobApplicationID,
-        status: 1,
-      },
-      include: [
-        {
-          model: companyMaster,
-          attributes: ['companyMasterID', 'companyName'],
-        },
-        {
-          model: BranchMaster,
-          attributes: [
-            'branchMasterID',
-            'branchName',
-            'branchCode',
-            'branchAddress',
-          ],
-        },
-        {
-          model: Department,
-          attributes: ['departmentId', 'departmentName'],
-        },
-        {
-          model: Designation,
-          attributes: ['designationId', 'designationName'],
-        },
-        {
-          model: JobPosting,
-          // attributes: ['jobTitle', 'employmentType', 'jobLocation'],
-          include: [
-            {
-              model: JobRoleClassification,
-              attributes: [
-                'jobRoleClassificationID',
-                'jobRoleClassificationName',
-                'jobRoleClassificationDescription',
-              ],
-            },
-          ],
-        },
-        {
-          model: BranchMaster,
-          as: 'interviewBranch',
-          attributes: [
-            'branchMasterID',
-            'branchName',
-            'branchCode',
-            'branchAddress',
-          ],
-        },
-        {
-          model: PreboardingMaster,
-          attributes: [
-            'preboardingMasterID',
-            'preboardingMasterName',
-            'preboardingMasterDescription',
-            'jobDescription',
-            'companyMasterID',
-          ],
-        },
-        { model: CountryMaster, attributes: ['countryName', 'countryCode'] },
-      ],
-    });
-    return res.status(200).json({ status: 200, data: jobApplicationData });
-  } catch (err) {
-    next(err);
-  }
-};
 exports.jobApplicationAcceptreject = async (req, res, next) => {
   const transaction = await sequelize.transaction();
   try {
@@ -483,8 +573,63 @@ exports.jobApplicationAcceptreject = async (req, res, next) => {
       preboardingMasterID,
     } = req.body;
 
+    if (!jobApplicationID) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: 'Job application ID is required.',
+      });
+    }
+    const status = Number(jobApplicationStatus);
+    if (![0, 2].includes(status)) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: 'Invalid job application status.',
+      });
+    }
+    if (
+      interViewType &&
+      !Object.values(InterViewTypeENUM).includes(interViewType)
+    ) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: 'Invalid interview type.',
+      });
+    }
+    if (
+      hasValue(interViewBranchMasterID) &&
+      !isValidPositiveID(interViewBranchMasterID)
+    ) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: 'Interview branch ID must be a positive integer.',
+      });
+    }
+    if (
+      hasValue(preboardingMasterID) &&
+      !isValidPositiveID(preboardingMasterID)
+    ) {
+      await transaction.rollback();
+      return res.status(400).json({
+        status: 400,
+        message: 'Preboarding master ID must be a positive integer.',
+      });
+    }
+
+    const tenantWhere = getJobTenantWhere(req.userDetails, {
+      jobApplicationID,
+      status: 1,
+    });
+    if (!tenantWhere) {
+      await transaction.rollback();
+      return res.status(403).json({ msg: 'Authorization Denied!' });
+    }
+
     const jobApplicationData = await JobApplication.findOne({
-      where: { jobApplicationID: jobApplicationID },
+      where: tenantWhere,
       include: [
         {
           model: companyMaster,
@@ -532,6 +677,7 @@ exports.jobApplicationAcceptreject = async (req, res, next) => {
           ],
         },
       ],
+      transaction,
     });
 
     if (!jobApplicationData) {
@@ -541,37 +687,113 @@ exports.jobApplicationAcceptreject = async (req, res, next) => {
         message: message.usermessage.notFoundMessage('Job Application'),
       });
     }
-    await JobApplication.update(
+    if (Number(jobApplicationData.jobApplicationStatus) !== 1) {
+      await transaction.rollback();
+      return res.status(409).json({
+        status: 409,
+        message: 'Only applied applications can be accepted or rejected.',
+      });
+    }
+
+    if (hasValue(interViewBranchMasterID)) {
+      const branchRole =
+        req.userDetails.role &&
+        req.userDetails.role.roleType === roleType.BRANCH_WISE;
+      const privilegedAdmin = [2, 3, 4].includes(Number(req.userDetails.admin));
+      const accessibleBranches = (req.userDetails.accessibleBranches || []).map(
+        Number
+      );
+      if (
+        branchRole &&
+        !privilegedAdmin &&
+        !accessibleBranches.includes(Number(interViewBranchMasterID))
+      ) {
+        await transaction.rollback();
+        return res.status(403).json({ msg: 'Authorization Denied!' });
+      }
+
+      const interviewBranch = await BranchMaster.findOne({
+        where: {
+          branchMasterID: interViewBranchMasterID,
+          companyMasterID: jobApplicationData.companyMasterID,
+          status: 1,
+        },
+        transaction,
+      });
+      if (!interviewBranch) {
+        await transaction.rollback();
+        return res.status(400).json({
+          status: 400,
+          message: 'Interview branch must belong to the application company.',
+        });
+      }
+    }
+
+    if (hasValue(preboardingMasterID)) {
+      const preboardingMaster = await PreboardingMaster.findOne({
+        where: {
+          preboardingMasterID,
+          companyMasterID: jobApplicationData.companyMasterID,
+          status: 1,
+        },
+        transaction,
+      });
+      if (!preboardingMaster) {
+        await transaction.rollback();
+        return res.status(400).json({
+          status: 400,
+          message:
+            'Preboarding configuration must belong to the application company.',
+        });
+      }
+    }
+
+    const updateValues = {
+      jobApplicationStatus: status,
+      interViewType,
+      interViewDate,
+      interViewTime,
+      interViewLink,
+      acceptRemarks,
+      rejectionRemarks,
+      updateBy: req.userDetails.userMasterId,
+      updateByIp: req.userDetails.userIpAddress,
+    };
+    if (hasValue(interViewBranchMasterID)) {
+      updateValues.interViewBranchMasterID = interViewBranchMasterID;
+    }
+    if (hasValue(preboardingMasterID)) {
+      updateValues.preboardingMasterID = preboardingMasterID;
+    }
+
+    const [updatedCount] = await JobApplication.update(
+      updateValues,
       {
-        jobApplicationStatus,
-        interViewType,
-        interViewDate,
-        interViewTime,
-        interViewLink,
-        acceptRemarks,
-        rejectionRemarks,
-        updateBy: req.userDetails.userMasterId,
-        updateByIp: req.userDetails.userIpAddress,
-        interViewBranchMasterID,
-        preboardingMasterID,
-      },
-      {
-        where: { jobApplicationID: jobApplicationID },
+        where: getJobTenantWhere(
+          req.userDetails,
+          { jobApplicationID, status: 1, jobApplicationStatus: 1 }
+        ),
         transaction,
       }
     );
+    if (!updatedCount) {
+      await transaction.rollback();
+      return res.status(409).json({
+        status: 409,
+        message: 'The application is no longer available for an update.',
+      });
+    }
 
-    await UserInbox.destroy(
-      {
-        where: {
-          activityTable: JobApplication.getTableName(),
-          activityTablePK: jobApplicationID,
-        },
+    await UserInbox.destroy({
+      where: {
+        activityTable: JobApplication.getTableName(),
+        activityTablePK: jobApplicationID,
+        companyMasterID: jobApplicationData.companyMasterID,
       },
-      { transaction }
-    );
+      transaction,
+    });
     const mailTypeID =
-      jobApplicationStatus === 2
+      status === 2
         ? mailTemplateTypes.jobApplicationAcceptMailTemplate
         : mailTemplateTypes.jobApplicationRejectMailTemplate;
 
@@ -586,7 +808,7 @@ exports.jobApplicationAcceptreject = async (req, res, next) => {
     return res.status(200).json({
       status: 200,
       message:
-        jobApplicationStatus === 2
+        status === 2
           ? 'Job Application Accept Successfully'
           : 'Job Application Reject Successfully',
     });

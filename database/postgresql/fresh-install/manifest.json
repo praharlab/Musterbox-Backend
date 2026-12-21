@@ -1,0 +1,73 @@
+{
+  "package": "Musterbox PostgreSQL 18 fresh-install package",
+  "status": "preparation-only-static",
+  "runtimeValidated": false,
+  "roleSeparation": {
+    "identities": [
+      "RDS provisioning administrator (provider-managed; no role name assumed)",
+      "musterbox_migrator",
+      "musterbox_app",
+      "musterbox_integrity_owner (NOLOGIN)"
+    ],
+    "schemaObjectOwner": "musterbox_migrator",
+    "sequelizeMetaOwner": "musterbox_migrator",
+    "integrityTriggerFunctionOwner": "musterbox_integrity_owner",
+    "applicationObjectGrants": "omitted pending runtime-verified least-privilege inventory",
+    "defaultPublicFunctionExecute": "revoked for objects created by musterbox_migrator",
+    "defaultPublicTypeUsage": "revoked for types created by musterbox_migrator",
+    "pgcrypto": "provisioned separately by the RDS provisioning administrator"
+  },
+  "sourceDump": "C:\\Users\\Admin\\Documents\\musterbox-postgres-schema-only.sql",
+  "objectCounts": {
+    "tables": 343,
+    "sequences": 340,
+    "enumTypes": 69,
+    "primaryKeys": 343,
+    "foreignKeys": 807,
+    "indexes": 215,
+    "functions": 46,
+    "dumpViews": 1,
+    "requiredViews": 5,
+    "extensions": 1
+  },
+  "requiredViewNames": [
+    "countrylist",
+    "ms_view_getform16",
+    "ms_view_getmenulist",
+    "userlist",
+    "ms_view_monthnamelist"
+  ],
+  "excludedMigrations": [
+    "migrations/20261121202000-add-punch-log-unique-indexes.js"
+  ],
+  "migrationRunner": "scripts/postgres-migration-runner.js",
+  "allowlistedMigrations": [
+    "migrations/20261121170000-reconcile-partner-code.js",
+    "migrations/20261121180000-add-user-token-version.js",
+    "migrations/20261121190000-reconcile-sentiment-schema.js",
+    "migrations/20261206213000-enforce-platform-bootstrap-company-user-integrity.js",
+    "migrations/20261121200000-create-platform-bootstrap-completions.js",
+    "migrations/20261211200000-enforce-single-platform-super-admin.js",
+    "migrations/20231207075353-create-sentiment-table-migration.js",
+    "migrations/20260922000000-rename-tankhwapatra-code-to-partner-code.js"
+  ],
+  "referenceOnlyFiles": ["sql/00-schema-only-reference.sql"],
+  "sqlFiles": [
+    "sql/01-extensions-and-types.sql",
+    "sql/02-tables-and-sequences.sql",
+    "sql/03-defaults-and-primary-keys.sql",
+    "sql/04-foreign-keys-and-indexes.sql",
+    "sql/05-functions.sql",
+    "sql/06-views.sql",
+    "sql/07-triggers-permissions.sql"
+  ],
+  "safety": [
+    "No records included",
+    "No database connection used",
+    "No SQL execution performed",
+    "No migrations or seeders executed",
+    "SQL Server punch-log migration excluded",
+    "PostgreSQL runner executes only the explicit migration allowlist",
+    "Historical baseline migrations are reconciled only after schema verification"
+  ]
+}

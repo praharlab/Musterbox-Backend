@@ -2,8 +2,6 @@ const Sequelize = require('sequelize');
 const CompanywiseReport = require('../models/companywiseReport');
 const message = require('../response_message/message');
 const companyMasters = require('../models/companyMaster');
-const sequelize = require('../config/database');
-const { executeQuery } = require('./common.controller');
 const { companyAttributes } = require('../utils/commonVars');
 
 exports.postAddCompanywiseReport = async (req, res, next) => {
@@ -198,28 +196,6 @@ exports.getCompanywiseReportByCompanyId = async (req, res, next) => {
     });
 
     return res.status(200).json({ status: 200, data: get_one_data });
-  } catch (err) {
-    next(err);
-  }
-};
-
-exports.getdataofreport = async (req, res, next) => {
-  try {
-    let { functionName, params } = await req.body;
-    let name;
-    if (params.length > 0) {
-      params = params.join();
-
-      name = functionName + '(' + params + ')';
-    } else {
-      name = functionName + '()';
-    }
-    let result = await executeQuery('SELECT * from public.' + name);
-    res.status(200).json({
-      status: 200,
-      message: 'SELECT * from public.' + name,
-      data: result,
-    });
   } catch (err) {
     next(err);
   }

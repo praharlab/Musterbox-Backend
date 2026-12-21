@@ -265,8 +265,7 @@ exports.listRoleMaster = async (req, res, next) => {
 
     const condition = {};
     // toDate = new Date(toDate).setDate(new Date(toDate).getDate + 1);
-    // A super admin (admin=2) lists roles across all companies and sends
-    // companyMasterID as 0/null/absent; only scope the query when one is given.
+    // The route middleware fixes companyMasterID to the authenticated company.
     if (companyMasterID) condition.companyMasterID = companyMasterID;
     if (fromDate && toDate)
       condition.createdAt = {
