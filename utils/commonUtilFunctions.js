@@ -5486,6 +5486,7 @@ async function employeeDepartment(userid, date) {
         as: 'department',
       },
     ],
+    transaction,
   });
 
   return getDepartment;
@@ -7159,6 +7160,7 @@ async function employeeWeekoffPolicy(userid, date) {
         as: 'weekoff',
       },
     ],
+    transaction,
   });
   return getWeekoffPolicy;
 }
@@ -11333,7 +11335,12 @@ async function getUserByDepartmentandDate(departmentId, date, page, limit) {
   return departmentUser;
 }
 
-async function getLastWeekOffHoliday(userID, tableName, SubscriptionEndDate) {
+async function getLastWeekOffHoliday(
+  userID,
+  tableName,
+  SubscriptionEndDate,
+  transaction
+) {
   const lastWeekOffDate = await weekoffHolidayTran.findOne({
     raw: true,
     where: {
@@ -11342,6 +11349,7 @@ async function getLastWeekOffHoliday(userID, tableName, SubscriptionEndDate) {
       date: { [Sequelize.Op.lte]: SubscriptionEndDate },
     },
     order: [['date', 'DESC']],
+    transaction,
   });
   return lastWeekOffDate;
 }
@@ -31101,8 +31109,8 @@ async function add_WeekOffHoliday_With_Transaction(
                       ? 'weekoff'
                       : 'holiday',
               },
-            },
-            { transaction }
+              transaction,
+            }
           );
 
           await weekoffHolidayTran.bulkCreate(insertdata, { transaction });
@@ -31118,6 +31126,7 @@ async function add_WeekOffHoliday_With_Transaction(
           ],
           status: [0, 1],
         },
+        transaction,
       });
 
       const companyMasterIDs = get_one_data.map((e) => e.companyMasterID);
@@ -31127,6 +31136,7 @@ async function add_WeekOffHoliday_With_Transaction(
           companyMasterId: companyMasterIDs,
           status: 1,
         },
+        transaction,
       });
       const findAllUserIDs = findAllUsers.map((e) => e.userMasterID);
       const getWeekoffPolicyByUsers = await EmployeeWeekOff.findAll({
@@ -31169,7 +31179,8 @@ async function add_WeekOffHoliday_With_Transaction(
           const LastWeekOffHoliday = await getLastWeekOffHoliday(
             user.userMasterID,
             'weekoff',
-            end_Date
+            end_Date,
+            transaction
           );
           start_Date = LastWeekOffHoliday
             ? LastWeekOffHoliday.date
@@ -31194,8 +31205,8 @@ async function add_WeekOffHoliday_With_Transaction(
                 },
                 tableName: 'weekoff',
               },
-            },
-            { transaction }
+              transaction,
+            }
           );
 
           const insertdata = weekoffDates;

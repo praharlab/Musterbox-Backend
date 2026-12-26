@@ -81,7 +81,12 @@ test('post-login response uses verified identity and provisioning-only navigatio
   });
   assert.deepEqual(
     responseBody.data.navigation.map(({ key }) => key),
-    ['company-onboarding', 'product-plans', 'company-subscriptions']
+    [
+      'company-management',
+      'company-onboarding',
+      'product-plans',
+      'company-subscriptions',
+    ]
   );
   assert.ok(
     responseBody.data.navigation.every((item) =>

@@ -524,3 +524,7 @@ exports.getActiveSubscription = async (req, res, next) => {
     next(err);
   }
 };
+
+const subscriptionMutations = require('./subscriptionMutations.controller');
+exports.postAddSubscription = subscriptionMutations.postAddSubscription;
+exports.postUpdateSubscription = subscriptionMutations.postUpdateSubscription;

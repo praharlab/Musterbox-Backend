@@ -6,6 +6,141 @@ const logger = require('../config/logger');
 const message = require('../response_message/message');
 const sequelize = require('../config/database');
 const FormMaster = require('../models/formMaster');
+const OperationMaster = require('../models/operation');
+const CompanySubscription = require('../models/subscriptionPlan');
+const CompanyMaster = require('../models/companyMaster');
+const RoleMaster = require('../models/roleMaster');
+const RolePermission = require('../models/rolePermission');
+const AuditLogs = require('../models/auditLogs');
+const { roleType } = require('../utils/dbUtils');
+const { reconcileCompanyRoles } = require('../utils/reconcileCompanyRoles');
+
+function requestError(messageText, statusCode = 400) {
+  const error = new Error(messageText);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function normalizePermissionRows(permissionRows, forms) {
+  if (!Array.isArray(permissionRows)) {
+    throw requestError('Product permissions must be an array.');
+  }
+
+  const formsByID = new Map(
+    forms.map((form) => [
+      Number(form.formMasterID),
+      new Set((form.operation || []).map(Number)),
+    ])
+  );
+  const seen = new Set();
+  return permissionRows.map((permission) => {
+    const formMasterID = Number(permission && permission.formMasterID);
+    const operationID = Number(permission && permission.operationID);
+    const key = `${formMasterID}:${operationID}`;
+    if (
+      !Number.isSafeInteger(formMasterID) ||
+      formMasterID <= 0 ||
+      !Number.isSafeInteger(operationID) ||
+      operationID <= 0 ||
+      !formsByID.has(formMasterID) ||
+      !formsByID.get(formMasterID).has(operationID)
+    ) {
+      throw requestError(
+        'A selected module or action is inactive or is not supported by that module.'
+      );
+    }
+    if (seen.has(key)) {
+      throw requestError(
+        'Product permissions cannot contain duplicate actions.'
+      );
+    }
+    seen.add(key);
+    return { formMasterID, operationID };
+  });
+}
+
+async function getSubscribedCompanyIDs(productMasterID, transaction) {
+  const subscriptions = await CompanySubscription.findAll({
+    raw: true,
+    attributes: ['companyMasterID'],
+    where: { productMasterID, status: 1 },
+    transaction,
+  });
+  const subscriberIDs = [
+    ...new Set(subscriptions.map((item) => Number(item.companyMasterID))),
+  ];
+  if (!subscriberIDs.length) return [];
+
+  const companies = await CompanyMaster.findAll({
+    raw: true,
+    attributes: ['companyMasterID'],
+    where: {
+      [Sequelize.Op.or]: [
+        { companyMasterID: subscriberIDs },
+        { parentCompanyMasterID: subscriberIDs },
+      ],
+      status: [0, 1],
+    },
+    transaction,
+  });
+  return [
+    ...new Set([
+      ...subscriberIDs,
+      ...companies.map((company) => Number(company.companyMasterID)),
+    ]),
+  ];
+}
+
+async function revokeRemovedTenantPermissions({
+  companyMasterIDs,
+  allowedPermissions,
+  actor,
+  transaction,
+}) {
+  if (!companyMasterIDs.length) return;
+
+  const roles = await RoleMaster.findAll({
+    raw: true,
+    attributes: ['roleMasterID'],
+    where: {
+      companyMasterID: companyMasterIDs,
+      roleType: roleType.COMPANY_WISE,
+      status: 1,
+    },
+    transaction,
+  });
+  const roleIDs = roles.map((role) => role.roleMasterID);
+  if (!roleIDs.length) return;
+
+  const permissions = await RolePermission.findAll({
+    raw: true,
+    attributes: [
+      'rolePermissionID',
+      'formMasterID',
+      'operationID',
+      'roleMasterID',
+    ],
+    where: { roleMasterID: roleIDs, status: 1 },
+    transaction,
+  });
+  const invalidPermissionIDs = permissions
+    .filter(
+      (permission) =>
+        !allowedPermissions.has(
+          `${permission.formMasterID}:${permission.operationID}`
+        )
+    )
+    .map((permission) => permission.rolePermissionID);
+  if (invalidPermissionIDs.length) {
+    await RolePermission.destroy({
+      where: { rolePermissionID: invalidPermissionIDs },
+      hooks: true,
+      individualHooks: true,
+      user: actor,
+      transaction,
+    });
+  }
+}
 /**
  * save product data.
  *
@@ -202,6 +337,78 @@ exports.getAllProductData = async (req, res, next) => {
   }
 };
 
+exports.getProductModuleOptions = async (_req, res, next) => {
+  try {
+    const forms = await FormMaster.findAll({
+      raw: true,
+      attributes: [
+        'formMasterID',
+        'formName',
+        'description',
+        'parentFormMasterID',
+        'operation',
+        'defaultRight',
+      ],
+      where: { status: 1 },
+      order: [['formMasterID', 'ASC']],
+    });
+    const supportedOperationIDs = [
+      ...new Set(
+        forms.flatMap((form) =>
+          Array.isArray(form.operation)
+            ? form.operation.map(Number).filter(Number.isSafeInteger)
+            : []
+        )
+      ),
+    ];
+    const operations = supportedOperationIDs.length
+      ? await OperationMaster.findAll({
+          raw: true,
+          attributes: ['operationID', 'operationName'],
+          where: {
+            operationID: supportedOperationIDs,
+            status: 1,
+          },
+        })
+      : [];
+    const operationNames = new Map(
+      operations.map((operation) => [
+        Number(operation.operationID),
+        operation.operationName,
+      ])
+    );
+    const formsByID = new Map(
+      forms.map((form) => [Number(form.formMasterID), form])
+    );
+    const modules = forms
+      .map((form) => ({
+        formMasterID: Number(form.formMasterID),
+        formName: form.formName,
+        description: form.description,
+        parentFormMasterID: form.parentFormMasterID,
+        parentFormName: form.parentFormMasterID
+          ? formsByID.get(Number(form.parentFormMasterID))?.formName || null
+          : null,
+        defaultRight: form.defaultRight,
+        operations: [
+          ...new Set(
+            (Array.isArray(form.operation) ? form.operation : [])
+              .map(Number)
+              .filter((operationID) => operationNames.has(operationID))
+          ),
+        ].map((operationID) => ({
+          operationID,
+          operationName: operationNames.get(operationID),
+        })),
+      }))
+      .filter((form) => form.formName && form.operations.length > 0);
+
+    return res.status(200).json({ status: 200, data: modules });
+  } catch (err) {
+    return next(err);
+  }
+};
+
 /**
  * find data with productMaster id
  *
@@ -220,38 +427,31 @@ exports.getProductById = async (req, res, next) => {
       raw: true,
     });
 
-    let getPermission = [];
-    getPermission = await ProductPermission.findAll({
+    if (!get_one_data) {
+      return res
+        .status(404)
+        .json({ status: 404, message: message.usermessage.deletedrecord });
+    }
+
+    const getPermission = await ProductPermission.findAll({
+      raw: true,
+      attributes: ['formMasterID', 'operationID'],
       where: {
         productMasterID: req.params.id,
+        status: 1,
       },
+      order: [
+        ['formMasterID', 'ASC'],
+        ['operationID', 'ASC'],
+      ],
     });
-
-    for (var i = 0; i < getPermission.length; i++) {
-      let getdata = await FormMaster.findOne({
-        where: {
-          formMasterID: getPermission[i].formMasterID,
-          status: 1,
-        },
-      });
-      getPermission[i].dataValues.parent = getdata.parentFormMasterID;
-    }
-
-    if (!get_one_data)
-      res
-        .status(200)
-        .json({ status: 200, message: message.usermessage.deletedrecord });
-    else
-      res.status(200).json({
-        stauts: 200,
-        data: get_one_data,
-        productPermission: getPermission,
-      });
+    return res.status(200).json({
+      status: 200,
+      data: get_one_data,
+      productPermission: getPermission,
+    });
   } catch (err) {
-    if (!err.statusCode) {
-      res.status(200).json({ status: 401, message: err.message, data: {} });
-    }
-    next(err);
+    return next(err);
   }
 };
 
@@ -261,55 +461,7 @@ exports.getProductById = async (req, res, next) => {
  * @param {id} productMasterID  to update id
  */
 exports.postUpdateProduct = async (req, res, next) => {
-  try {
-    let = {
-      productMasterID,
-      productName,
-      productCode,
-      productPrice,
-      description,
-      productPrice,
-      totalUser,
-      totalTracking,
-      updateBy,
-      updateByIp,
-    } = await req.body;
-
-    let result = await sequelize.transaction(async (t) => {
-      let change_data_status = await ProductMaster.update(
-        {
-          productName,
-          productCode,
-          productPrice,
-          description,
-          productPrice,
-          totalUser,
-          totalTracking,
-          updateBy,
-          updateByIp,
-        },
-        {
-          where: { productMasterID: productMasterID },
-          transaction: t,
-        }
-      );
-
-      res
-        .status(200)
-        .json({ status: 200, message: message.usermessage.productupdate });
-      return change_data_status;
-    });
-  } catch (err) {
-    if (!err.statusCode) {
-      err.statusCode = 401;
-      res.status(200).json({ status: 401, message: err.message, data: {} });
-    }
-    next(err);
-  }
-};
-
-exports.postUpdateProduct = async (req, res, next) => {
-  const transaction = await sequelize.transaction();
+  let transaction;
   try {
     const {
       formarray,
@@ -320,52 +472,267 @@ exports.postUpdateProduct = async (req, res, next) => {
       description,
       totalUser,
       totalTracking,
-      updateBy,
-      updateByIp,
+      reconcileExistingCompanies = false,
     } = await req.body;
-    console.log(req.body);
+    const parsedProductID = Number(productMasterID);
+    if (!Number.isSafeInteger(parsedProductID) || parsedProductID <= 0) {
+      throw requestError('A valid product ID is required.');
+    }
+    if (
+      typeof reconcileExistingCompanies !== 'boolean' ||
+      typeof productName !== 'string' ||
+      !productName.trim() ||
+      typeof productCode !== 'string' ||
+      !productCode.trim() ||
+      typeof description !== 'string' ||
+      !description.trim()
+    ) {
+      throw requestError('Complete all required product details.');
+    }
+    const parseLimit = (value, label) => {
+      const parsed = Number(value);
+      if (
+        (typeof value !== 'number' &&
+          !(typeof value === 'string' && /^\d+$/.test(value))) ||
+        !Number.isSafeInteger(parsed) ||
+        parsed < 0
+      ) {
+        throw requestError(`${label} must be a non-negative whole number.`);
+      }
+      return parsed;
+    };
+    const parsedPrice = parseLimit(productPrice, 'Product price');
+    const parsedTotalUser = parseLimit(totalUser, 'Total users');
+    const parsedTotalTracking = parseLimit(
+      totalTracking,
+      'Total tracking users'
+    );
+
+    transaction = await sequelize.transaction();
+    const product = await ProductMaster.findOne({
+      where: {
+        productMasterID: parsedProductID,
+        status: { [Sequelize.Op.in]: [0, 1] },
+      },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    if (!product)
+      throw requestError('The selected product was not found.', 404);
+
+    const forms = await FormMaster.findAll({
+      raw: true,
+      attributes: ['formMasterID', 'operation'],
+      where: { status: 1 },
+      transaction,
+    });
+    if (formarray !== undefined && !Array.isArray(formarray)) {
+      throw requestError('Product permissions must be an array.');
+    }
+    const previousPermissionRows = await ProductPermission.findAll({
+      raw: true,
+      attributes: ['formMasterID', 'operationID', 'status'],
+      where: { productMasterID: parsedProductID },
+      transaction,
+    });
+    const previousPermissions = previousPermissionRows.filter(
+      (permission) => Number(permission.status) === 1
+    );
+    const permissions =
+      formarray === undefined
+        ? previousPermissions.map(({ formMasterID, operationID }) => ({
+            formMasterID: Number(formMasterID),
+            operationID: Number(operationID),
+          }))
+        : normalizePermissionRows(formarray, forms);
+    const permissionKey = (permission) =>
+      `${permission.formMasterID}:${permission.operationID}`;
+    const previousPermissionKeys = new Set(
+      previousPermissions.map(permissionKey)
+    );
+    const nextPermissionKeys = new Set(permissions.map(permissionKey));
+    const entitlementsChanged =
+      formarray !== undefined &&
+      (previousPermissions.length !== nextPermissionKeys.size ||
+        [...previousPermissionKeys].some(
+          (key) => !nextPermissionKeys.has(key)
+        ));
+
+    const [activeOperations, productPermissionRows] = await Promise.all([
+      formarray === undefined
+        ? []
+        : OperationMaster.findAll({
+            raw: true,
+            attributes: ['operationID'],
+            where: {
+              status: 1,
+              operationID: [
+                ...new Set(
+                  forms.flatMap((form) =>
+                    Array.isArray(form.operation)
+                      ? form.operation.map(Number).filter(Number.isSafeInteger)
+                      : []
+                  )
+                ),
+              ],
+            },
+            transaction,
+          }),
+      formarray === undefined
+        ? []
+        : ProductPermission.findAll({
+            raw: true,
+            attributes: ['productPermissionID'],
+            where: { productMasterID: parsedProductID },
+            transaction,
+          }),
+    ]);
+    const activeOperationIDs = new Set(
+      activeOperations.map((operation) => Number(operation.operationID))
+    );
+    if (formarray !== undefined) {
+      const validatedPermissions = normalizePermissionRows(
+        permissions.filter((permission) =>
+          activeOperationIDs.has(permission.operationID)
+        ),
+        forms.map((form) => ({
+          ...form,
+          operation: (form.operation || []).filter((operationID) =>
+            activeOperationIDs.has(Number(operationID))
+          ),
+        }))
+      );
+      if (validatedPermissions.length !== permissions.length) {
+        throw requestError(
+          'One or more selected actions are inactive or unsupported.'
+        );
+      }
+    }
 
     await ProductMaster.update(
       {
-        productName,
-        productCode,
-        productPrice,
-        description,
-        productPrice,
-        totalUser,
-        totalTracking,
-        updateBy,
-        updateByIp,
+        productName: productName.trim(),
+        productCode: productCode.trim(),
+        productPrice: parsedPrice,
+        description: description.trim(),
+        totalUser: parsedTotalUser,
+        totalTracking: parsedTotalTracking,
+        updateBy: req.userDetails.userMasterId,
+        updateByIp: req.userDetails.userIpAddress,
       },
       {
-        where: { productMasterID: productMasterID },
+        where: { productMasterID: parsedProductID },
         transaction,
       }
     );
 
-    await ProductPermission.destroy({
-      where: {
-        productMasterID: productMasterID,
-      },
-      force: true,
-      transaction,
-    });
-
-    for (let item of formarray) {
-      item.productMasterID = productMasterID;
+    if (
+      formarray !== undefined &&
+      entitlementsChanged &&
+      productPermissionRows.length
+    ) {
+      await ProductPermission.destroy({
+        where: {
+          productMasterID: parsedProductID,
+        },
+        force: true,
+        transaction,
+      });
+    }
+    if (formarray !== undefined && entitlementsChanged && permissions.length) {
+      await ProductPermission.bulkCreate(
+        permissions.map((permission) => ({
+          ...permission,
+          productMasterID: parsedProductID,
+          status: 1,
+          createBy: req.userDetails.userMasterId,
+          createByIp: req.userDetails.userIpAddress,
+        })),
+        { transaction }
+      );
     }
 
-    await ProductPermission.bulkCreate(formarray, { transaction });
+    const allowedPermissions = new Set(permissions.map(permissionKey));
+    const subscribedCompanyIDs = entitlementsChanged
+      ? await getSubscribedCompanyIDs(parsedProductID, transaction)
+      : [];
+    if (subscribedCompanyIDs.length && entitlementsChanged) {
+      if (reconcileExistingCompanies) {
+        await Promise.all(
+          subscribedCompanyIDs.map((companyMasterID) =>
+            reconcileCompanyRoles({
+              companyMasterID,
+              productMasterID: parsedProductID,
+              actor: req.userDetails,
+              transaction,
+            })
+          )
+        );
+      } else {
+        await revokeRemovedTenantPermissions({
+          companyMasterIDs: subscribedCompanyIDs,
+          allowedPermissions,
+          actor: req.userDetails,
+          transaction,
+        });
+      }
+    }
+
+    await AuditLogs.create(
+      {
+        operation: 'Update',
+        oldValue: {
+          product: product.toJSON(),
+          permissions: previousPermissionRows,
+        },
+        newValue: {
+          product: {
+            productMasterID: parsedProductID,
+            productName: productName.trim(),
+            productCode: productCode.trim(),
+            description: description.trim(),
+            productPrice: parsedPrice,
+            totalUser: parsedTotalUser,
+            totalTracking: parsedTotalTracking,
+          },
+          permissions,
+          reconcileExistingCompanies:
+            entitlementsChanged && reconcileExistingCompanies,
+          existingCompaniesReconciled:
+            entitlementsChanged &&
+            reconcileExistingCompanies &&
+            subscribedCompanyIDs.length > 0,
+        },
+        tableName: 'productMaster',
+        updateBy: req.userDetails.userMasterId,
+        updateByIp: req.userDetails.userIpAddress,
+      },
+      { transaction }
+    );
+
     await transaction.commit();
     return res.status(200).json({
       status: 200,
-      message: 'Product updated Successfully',
-      data: formarray,
+      message: 'Product and module permissions updated successfully.',
+      data: {
+        permissions,
+        existingCompaniesReconciled:
+          entitlementsChanged &&
+          reconcileExistingCompanies &&
+          subscribedCompanyIDs.length > 0,
+      },
     });
   } catch (err) {
-    await transaction.rollback();
-
-    next(err);
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
+    if (err.statusCode && err.statusCode < 500) {
+      return res.status(err.statusCode).json({
+        status: err.statusCode,
+        message: err.message,
+      });
+    }
+    return next(err);
   }
 };
 

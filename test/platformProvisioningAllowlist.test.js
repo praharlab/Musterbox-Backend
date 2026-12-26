@@ -11,11 +11,16 @@ function request(method, originalUrl) {
 
 test('allows only explicitly listed company and plan provisioning routes', () => {
   const allowedRequests = [
+    request('GET', '/companymaster/v1/onboarding/options'),
+    request('POST', '/companymaster/v1/onboard'),
     request('POST', '/companymaster/v1/add'),
     request('POST', '/companymaster/v1/getalldata'),
+    request('POST', '/companymaster/v1/statuschange'),
     request('GET', '/companymaster/v1/getCompanySubscriptionPlanAnalyticsData'),
     request('GET', '/companymaster/v1/getbyid/14'),
     request('POST', '/productmaster/v1/updatebyid'),
+    request('GET', '/productmaster/v1/modules'),
+    request('GET', '/api/productmaster/v1/modules'),
     request('GET', '/productmaster/v1/getbyid/4'),
     request('POST', '/subscription/v1/add'),
     request('POST', '/subscription/v1/getActiveSubscription'),
@@ -73,7 +78,12 @@ test('post-login navigation contains only the approved provisioning groups', () 
 
   assert.deepEqual(
     navigation.map(({ key }) => key),
-    ['company-onboarding', 'product-plans', 'company-subscriptions']
+    [
+      'company-management',
+      'company-onboarding',
+      'product-plans',
+      'company-subscriptions',
+    ]
   );
   assert.ok(navigation.every((item) => item.permissions.length > 0));
   assert.ok(
@@ -89,5 +99,15 @@ test('post-login navigation contains only the approved provisioning groups', () 
     navigation
       .find((item) => item.key === 'company-onboarding')
       .permissions.includes('POST /companyServiceStatus/v1/listdata')
+  );
+  assert.ok(
+    navigation
+      .find((item) => item.key === 'company-onboarding')
+      .permissions.includes('POST /companymaster/v1/onboard')
+  );
+  assert.ok(
+    navigation
+      .find((item) => item.key === 'company-management')
+      .permissions.includes('POST /companymaster/v1/statuschange')
   );
 });

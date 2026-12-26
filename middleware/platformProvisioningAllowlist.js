@@ -1,11 +1,15 @@
 const platformProvisioningRoutes = [
+  ['GET', '/companymaster/v1/onboarding/options'],
+  ['POST', '/companymaster/v1/onboard'],
   ['POST', '/companymaster/v1/add'],
   ['POST', '/companymaster/v1/getalldata'],
+  ['POST', '/companymaster/v1/statuschange'],
   ['POST', '/companymaster/v1/search'],
   ['POST', '/companymaster/v2/getalldata'],
   ['GET', '/companymaster/v1/getCompanySubscriptionPlanAnalyticsData'],
   ['POST', '/productmaster/v1/add'],
   ['POST', '/productmaster/v1/getalldata'],
+  ['GET', '/productmaster/v1/modules'],
   ['POST', '/productmaster/v1/updatebyid'],
   ['POST', '/productmaster/v1/statuschanges'],
   ['POST', '/subscription/v1/add'],
@@ -19,6 +23,12 @@ const platformProvisioningRoutes = [
 ];
 
 const platformProvisioningNavigation = [
+  {
+    key: 'company-management',
+    label: 'Companies',
+    resourcePath: '/companymaster/',
+    recordPath: '/companymaster/v1/getbyid/:id',
+  },
   {
     key: 'company-onboarding',
     label: 'Company onboarding',
@@ -42,7 +52,8 @@ const platformProvisioningNavigation = [
 
 function getRequestPath(req) {
   const requestUrl = req.originalUrl || req.url || '';
-  return requestUrl.split('?')[0].replace(/\/+$/, '') || '/';
+  const path = requestUrl.split('?')[0].replace(/\/+$/, '') || '/';
+  return path.startsWith('/api/') ? path.slice(4) : path;
 }
 
 function getPlatformProvisioningNavigation() {

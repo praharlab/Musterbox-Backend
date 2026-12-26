@@ -38,6 +38,52 @@ const Shift = require('../models/shift');
 const ShiftTIme = require('../models/shiftTime');
 const { asiaKolkataDateTime } = require('../utils/commonUtilFunctions');
 const { userAttributes, companyAttributes } = require('../utils/commonVars');
+const bcrypt = require('bcrypt');
+const UserRole = require('../models/userRole');
+const CompanyServiceStatus = require('../models/companyServiceStatus');
+const AuditLogs = require('../models/auditLogs');
+const { reconcileCompanyRoles } = require('../utils/reconcileCompanyRoles');
+
+async function createCompanyRecord(companyData, transaction) {
+  return companyMasters.create(
+    {
+      companyName: companyData.companyName,
+      companyAddress: companyData.companyAddress,
+      companyLogo: companyData.companyLogo || '',
+      companyWebsite: companyData.companyWebsite || null,
+      companyEmail: companyData.companyEmail || null,
+      companyTypeid: companyData.companyTypeid,
+      cpName: companyData.cpName || null,
+      cpMobileNo: companyData.cpMobileNo || null,
+      cpEmail: companyData.cpEmail || null,
+      parentCompanyMasterID: companyData.parentCompanyMasterID || 0,
+      subCompanyRequired: companyData.subCompanyRequired || 0,
+      employeeCodePattern: companyData.employeeCodePattern || null,
+      employeeCodeType: companyData.employeeCodeType || null,
+      expenseDatePicker: companyData.expenseDatePicker || null,
+      status: companyData.status === undefined ? 1 : companyData.status,
+      createBy: companyData.createBy || null,
+      createByIp: companyData.createByIp || null,
+      cityMasterID: companyData.cityMasterID || null,
+      panNumber: companyData.panNumber || null,
+      tanNumber: companyData.tanNumber || null,
+      companyDescription: companyData.companyDescription || null,
+      authorizedSignature: companyData.authorizedSignature || null,
+      ownerName: companyData.ownerName || null,
+      ownerFatherName: companyData.ownerFatherName || null,
+      tdsdeduction: companyData.tdsdeduction || false,
+      cinNumber: companyData.cinNumber || null,
+      fileUploadType: companyData.fileUploadType || null,
+      setUpTime:
+        companyData.setUpTime === undefined || companyData.setUpTime === ''
+          ? null
+          : companyData.setUpTime,
+      letterHead: companyData.letterHead || null,
+      otp: companyData.otp || null,
+    },
+    { transaction }
+  );
+}
 
 /**
  * save city data.
@@ -153,7 +199,7 @@ exports.postAddCompany = async (req, res, next) => {
       ? req.files.letterHead[0].filename
       : '';
 
-    let insert_db_status = await companyMasters.create(
+    let insert_db_status = await createCompanyRecord(
       {
         companyName,
         companyAddress,
@@ -186,7 +232,7 @@ exports.postAddCompany = async (req, res, next) => {
         setUpTime,
         letterHead,
       },
-      { transaction }
+      transaction
     );
 
     if (parentCompanyMasterID == 0 || !parentCompanyMasterID) {
@@ -854,6 +900,782 @@ exports.postAddCompany = async (req, res, next) => {
   } catch (err) {
     await transaction.rollback();
     next(err);
+  }
+};
+
+exports.getOnboardingOptions = async (_req, res, next) => {
+  try {
+    const [
+      products,
+      productPermissions,
+      companyTypes,
+      stages,
+      companies,
+      subscriptions,
+      companyRoles,
+    ] = await Promise.all([
+      ProductMaster.findAll({
+        raw: true,
+        where: { status: 1 },
+        order: [['productName', 'ASC']],
+      }),
+      ProductPermission.findAll({
+        raw: true,
+        where: { status: 1 },
+        attributes: ['productMasterID', 'formMasterID', 'operationID'],
+      }),
+      CompanyType.findAll({
+        raw: true,
+        where: { status: 1 },
+        order: [['companyTypename', 'ASC']],
+      }),
+      CompanyServiceStatus.findAll({
+        raw: true,
+        where: { status: 1 },
+        order: [['CompanyServiceStatusName', 'ASC']],
+      }),
+      companyMasters.findAll({
+        raw: true,
+        where: { status: [0, 1] },
+        attributes: [
+          'companyMasterID',
+          'companyName',
+          'companyAddress',
+          'companyWebsite',
+          'companyEmail',
+          'companyTypeid',
+          'cityMasterID',
+          'cpName',
+          'cpMobileNo',
+          'cpEmail',
+          'panNumber',
+          'tanNumber',
+          'companyDescription',
+          'ownerName',
+          'ownerFatherName',
+          'cinNumber',
+          'status',
+        ],
+        order: [['companyName', 'ASC']],
+      }),
+      CompanySubscriptionMaster.findAll({
+        raw: true,
+        where: { status: 1 },
+        attributes: [
+          'companyMasterID',
+          'productMasterID',
+          'startDate',
+          'endDate',
+          'totalUser',
+          'totalTracking',
+        ],
+      }),
+      RoleMaster.findAll({
+        raw: true,
+        where: {
+          roleName: ['Admin', 'Employee'],
+          roleType: roleType.COMPANY_WISE,
+          companyAccessType: companyAccessType.OWN_COMPANY,
+          status: 1,
+        },
+        attributes: ['roleMasterID', 'companyMasterID', 'roleName'],
+      }),
+    ]);
+    const roleIDs = companyRoles.map((role) => role.roleMasterID);
+    const roleAssignments = roleIDs.length
+      ? await UserRole.findAll({
+          raw: true,
+          where: { roleMasterID: roleIDs, status: 1 },
+          attributes: ['roleMasterID', 'userMasterID'],
+        })
+      : [];
+    const rolePermissions = roleIDs.length
+      ? await RolePermission.findAll({
+          raw: true,
+          where: { roleMasterID: roleIDs, status: 1 },
+          attributes: ['roleMasterID', 'formMasterID', 'operationID'],
+        })
+      : [];
+    const adminRoleIDs = new Set(
+      companyRoles
+        .filter((role) => role.roleName === 'Admin')
+        .map((role) => String(role.roleMasterID))
+    );
+    const assignedAdminUserIDs = [
+      ...new Set(
+        roleAssignments
+          .filter((assignment) =>
+            adminRoleIDs.has(String(assignment.roleMasterID))
+          )
+          .map((assignment) => assignment.userMasterID)
+      ),
+    ];
+    const activeAdminUsers = assignedAdminUserIDs.length
+      ? await UserMaster.findAll({
+          raw: true,
+          where: {
+            userMasterID: assignedAdminUserIDs,
+            status: 1,
+            admin: { [Sequelize.Op.ne]: 2 },
+          },
+          attributes: ['userMasterID', 'companyMasterId'],
+        })
+      : [];
+    const roleByID = new Map(
+      companyRoles.map((role) => [
+        String(role.roleMasterID),
+        {
+          companyMasterID: Number(role.companyMasterID),
+          roleName: role.roleName,
+        },
+      ])
+    );
+    const adminsByCompany = new Set(
+      roleAssignments
+        .filter((assignment) =>
+          adminRoleIDs.has(String(assignment.roleMasterID))
+        )
+        .filter((assignment) =>
+          activeAdminUsers.some(
+            (user) =>
+              Number(user.userMasterID) === Number(assignment.userMasterID) &&
+              Number(user.companyMasterId) ===
+                roleByID.get(String(assignment.roleMasterID))?.companyMasterID
+          )
+        )
+        .map(
+          (assignment) =>
+            roleByID.get(String(assignment.roleMasterID))?.companyMasterID
+        )
+    );
+    const rolesByCompany = new Map();
+    companyRoles.forEach((role) => {
+      const companyID = Number(role.companyMasterID);
+      if (!rolesByCompany.has(companyID)) {
+        rolesByCompany.set(companyID, new Set());
+      }
+      rolesByCompany.get(companyID).add(role.roleName);
+    });
+    const subscriptionsByCompany = new Map(
+      subscriptions.map((subscription) => [
+        Number(subscription.companyMasterID),
+        subscription,
+      ])
+    );
+    const formIDs = [
+      ...new Set(productPermissions.map((item) => item.formMasterID)),
+    ];
+    const forms = formIDs.length
+      ? await FormMaster.findAll({
+          raw: true,
+          where: { formMasterID: formIDs, status: 1 },
+          attributes: ['formMasterID', 'formName', 'description'],
+        })
+      : [];
+    const activeFormIDs = new Set(
+      forms.map((form) => String(form.formMasterID))
+    );
+    const companiesWithSetupStatus = companies.map((company) => {
+      const companyID = Number(company.companyMasterID);
+      const companyRoleNames = rolesByCompany.get(companyID) || new Set();
+      const activeSubscription = subscriptionsByCompany.get(companyID) || null;
+      const companyAdminRoleIDs = new Set(
+        companyRoles
+          .filter(
+            (role) =>
+              Number(role.companyMasterID) === companyID &&
+              role.roleName === 'Admin'
+          )
+          .map((role) => String(role.roleMasterID))
+      );
+      const companyAdminPermissions = rolePermissions.filter((permission) =>
+        companyAdminRoleIDs.has(String(permission.roleMasterID))
+      );
+      const enabledFormIDs = new Set(
+        companyAdminPermissions.map((permission) =>
+          String(permission.formMasterID)
+        )
+      );
+      const enabledProductPermissions = productPermissions.filter(
+        (permission) =>
+          activeSubscription &&
+          Number(permission.productMasterID) ===
+            Number(activeSubscription.productMasterID) &&
+          activeFormIDs.has(String(permission.formMasterID)) &&
+          (!enabledFormIDs.size ||
+            enabledFormIDs.has(String(permission.formMasterID)))
+      );
+      const expectedAdminPermissions = new Set(
+        enabledProductPermissions.map(
+          (permission) => `${permission.formMasterID}:${permission.operationID}`
+        )
+      );
+      const actualAdminPermissions = new Set(
+        companyAdminPermissions.map(
+          (permission) => `${permission.formMasterID}:${permission.operationID}`
+        )
+      );
+      const hasAdminPermissions =
+        expectedAdminPermissions.size > 0 &&
+        expectedAdminPermissions.size === actualAdminPermissions.size &&
+        [...expectedAdminPermissions].every((permission) =>
+          actualAdminPermissions.has(permission)
+        );
+      return {
+        ...company,
+        hasAdmin: adminsByCompany.has(companyID),
+        hasAdminRole: companyRoleNames.has('Admin'),
+        hasEmployeeRole: companyRoleNames.has('Employee'),
+        hasModulePermissions: hasAdminPermissions,
+        subscription: activeSubscription,
+        setupStatus:
+          adminsByCompany.has(companyID) &&
+          companyRoleNames.has('Admin') &&
+          companyRoleNames.has('Employee') &&
+          activeSubscription &&
+          hasAdminPermissions
+            ? 'Complete'
+            : 'Incomplete',
+      };
+    });
+    const formsByID = new Map(
+      forms.map((form) => [String(form.formMasterID), form])
+    );
+    const permissionsByProduct = new Map();
+    productPermissions.forEach((permission) => {
+      const form = formsByID.get(String(permission.formMasterID));
+      if (!form) {
+        return;
+      }
+      const productID = String(permission.productMasterID);
+      if (!permissionsByProduct.has(productID)) {
+        permissionsByProduct.set(productID, new Map());
+      }
+      const productForms = permissionsByProduct.get(productID);
+      const formID = String(permission.formMasterID);
+      if (!productForms.has(formID)) {
+        productForms.set(formID, {
+          formMasterID: permission.formMasterID,
+          formName: form.formName,
+          description: form.description,
+          operationIDs: [],
+        });
+      }
+      const module = productForms.get(formID);
+      if (!module.operationIDs.includes(permission.operationID)) {
+        module.operationIDs.push(permission.operationID);
+      }
+    });
+
+    return res.status(200).json({
+      status: 200,
+      data: {
+        products: products.map((product) => ({
+          ...product,
+          modules: Array.from(
+            (
+              permissionsByProduct.get(String(product.productMasterID)) ||
+              new Map()
+            ).values()
+          ),
+        })),
+        companyTypes,
+        stages,
+        companies: companiesWithSetupStatus,
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+exports.postOnboardCompany = async (req, res, next) => {
+  let transaction;
+  try {
+    transaction = await sequelize.transaction();
+    const {
+      companyMasterID,
+      company,
+      firstAdmin,
+      productMasterID,
+      startDate,
+      endDate,
+      totalUser,
+      totalTracking,
+      moduleFormMasterIDs,
+      operationalConfiguration = {},
+    } = req.body || {};
+    const actor = req.userDetails;
+    const actorID = Number(actor && actor.userMasterId);
+    if (
+      Number(actor && actor.admin) !== 2 ||
+      !Number.isSafeInteger(actorID) ||
+      actorID <= 0
+    ) {
+      const error = new Error(
+        'Authenticated Platform Super Admin is required.'
+      );
+      error.statusCode = 403;
+      throw error;
+    }
+    if (
+      !operationalConfiguration ||
+      typeof operationalConfiguration !== 'object' ||
+      Array.isArray(operationalConfiguration)
+    ) {
+      const error = new Error('Operational configuration must be an object.');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (
+      operationalConfiguration.setUpTime !== undefined &&
+      operationalConfiguration.setUpTime !== null &&
+      operationalConfiguration.setUpTime !== '' &&
+      (!Number.isSafeInteger(Number(operationalConfiguration.setUpTime)) ||
+        Number(operationalConfiguration.setUpTime) < 0)
+    ) {
+      const error = new Error(
+        'Setup time must be a non-negative whole number.'
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+    if (
+      operationalConfiguration.tdsdeduction !== undefined &&
+      typeof operationalConfiguration.tdsdeduction !== 'boolean'
+    ) {
+      const error = new Error('TDS deduction setting must be true or false.');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (
+      operationalConfiguration.employeeCodeType &&
+      !['pattern', 'manual'].includes(operationalConfiguration.employeeCodeType)
+    ) {
+      const error = new Error('Select a supported employee code mode.');
+      error.statusCode = 400;
+      throw error;
+    }
+    const isRecovery =
+      companyMasterID !== undefined && companyMasterID !== null;
+    const parsedCompanyID = Number(companyMasterID);
+    if (
+      isRecovery &&
+      (!Number.isSafeInteger(parsedCompanyID) || parsedCompanyID <= 0)
+    ) {
+      const error = new Error('A valid existing company ID is required.');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (
+      !isRecovery &&
+      (!company ||
+        !String(company.companyName || '').trim() ||
+        !String(company.companyAddress || '').trim())
+    ) {
+      const error = new Error('Company name and address are required.');
+      error.statusCode = 400;
+      throw error;
+    }
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    const validDate = (value) => {
+      if (typeof value !== 'string' || !datePattern.test(value)) {
+        return false;
+      }
+      const date = new Date(`${value}T00:00:00.000Z`);
+      return (
+        !Number.isNaN(date.getTime()) &&
+        date.toISOString().slice(0, 10) === value
+      );
+    };
+    if (!validDate(startDate) || !validDate(endDate) || endDate <= startDate) {
+      const error = new Error(
+        'Subscription end date must be after its valid start date.'
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const productID = Number(productMasterID);
+    const product = await ProductMaster.findOne({
+      where: { productMasterID: productID, status: 1 },
+      transaction,
+    });
+    if (!product) {
+      const error = new Error('The selected product is missing or inactive.');
+      error.statusCode = 400;
+      throw error;
+    }
+    const parseLimit = (value, label, maximum) => {
+      const parsed = Number(value);
+      if (
+        (typeof value !== 'number' &&
+          !(typeof value === 'string' && /^\d+$/.test(value))) ||
+        !Number.isSafeInteger(parsed) ||
+        parsed < 0 ||
+        parsed > Number(maximum)
+      ) {
+        const error = new Error(
+          `${label} must be a non-negative value within the selected plan limit.`
+        );
+        error.statusCode = 400;
+        throw error;
+      }
+      return parsed;
+    };
+    const userLimit = parseLimit(totalUser, 'User limit', product.totalUser);
+    const trackingLimit = parseLimit(
+      totalTracking,
+      'Tracking limit',
+      product.totalTracking
+    );
+    if (
+      moduleFormMasterIDs !== undefined &&
+      (!Array.isArray(moduleFormMasterIDs) ||
+        moduleFormMasterIDs.some(
+          (formID) =>
+            !Number.isSafeInteger(Number(formID)) || Number(formID) <= 0
+        ))
+    ) {
+      const error = new Error('Selected modules must be valid module IDs.');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    let companyRecord;
+    let existingAdminUser = null;
+    let existingSubscription = null;
+    if (isRecovery) {
+      companyRecord = await companyMasters.findOne({
+        where: { companyMasterID: parsedCompanyID, status: 1 },
+        transaction,
+        lock: transaction.LOCK.UPDATE,
+      });
+      if (!companyRecord) {
+        const error = new Error(
+          'The active company selected for recovery was not found.'
+        );
+        error.statusCode = 404;
+        throw error;
+      }
+      existingSubscription = await CompanySubscriptionMaster.findOne({
+        where: { companyMasterID: parsedCompanyID, status: 1 },
+        transaction,
+      });
+      if (existingSubscription) {
+        if (
+          Number(existingSubscription.productMasterID) !==
+            Number(product.productMasterID) ||
+          String(existingSubscription.startDate).slice(0, 10) !== startDate ||
+          String(existingSubscription.endDate).slice(0, 10) !== endDate ||
+          Number(existingSubscription.totalUser) !== userLimit ||
+          Number(existingSubscription.totalTracking) !== trackingLimit
+        ) {
+          const error = new Error(
+            'This company already has a subscription. Use subscription management to change its plan or limits.'
+          );
+          error.statusCode = 409;
+          throw error;
+        }
+      }
+      const existingAdminRole = await RoleMaster.findOne({
+        where: {
+          companyMasterID: parsedCompanyID,
+          roleName: 'Admin',
+          status: 1,
+        },
+        transaction,
+      });
+      if (existingAdminRole) {
+        const activeAdminAssignment = await UserRole.findOne({
+          where: { roleMasterID: existingAdminRole.roleMasterID, status: 1 },
+          transaction,
+        });
+        if (activeAdminAssignment) {
+          existingAdminUser = await UserMaster.findOne({
+            where: {
+              userMasterID: activeAdminAssignment.userMasterID,
+              companyMasterId: parsedCompanyID,
+              status: 1,
+              admin: { [Sequelize.Op.ne]: 2 },
+            },
+            transaction,
+          });
+        }
+      }
+      if (!existingAdminUser && firstAdmin && firstAdmin.userNumber) {
+        const matchingAdmin = await UserMaster.findOne({
+          where: {
+            userNumber: String(firstAdmin.userNumber).trim(),
+            status: 1,
+          },
+          transaction,
+        });
+        if (
+          matchingAdmin &&
+          Number(matchingAdmin.companyMasterId) === parsedCompanyID &&
+          Number(matchingAdmin.admin) !== 2
+        ) {
+          existingAdminUser = matchingAdmin;
+        }
+      }
+    } else {
+      const companyName = String(company.companyName).trim();
+      const duplicateCompany = await companyMasters.findOne({
+        where: {
+          [Sequelize.Op.and]: [
+            Sequelize.where(
+              Sequelize.fn(
+                'LOWER',
+                Sequelize.fn('TRIM', Sequelize.col('companyName'))
+              ),
+              Sequelize.Op.eq,
+              companyName.toLowerCase()
+            ),
+            { status: [0, 1] },
+          ],
+        },
+        transaction,
+      });
+      if (duplicateCompany) {
+        const error = new Error('A company with this name already exists.');
+        error.statusCode = 409;
+        throw error;
+      }
+      const typeID = Number(company.companyTypeid);
+      const activeCompanyType = await CompanyType.findOne({
+        where: { companyTypeID: typeID, status: 1 },
+        transaction,
+      });
+      if (!activeCompanyType) {
+        const error = new Error('Select an active industry/company type.');
+        error.statusCode = 400;
+        throw error;
+      }
+      companyRecord = await createCompanyRecord(
+        {
+          companyName,
+          companyAddress: String(company.companyAddress).trim(),
+          companyTypeid: typeID,
+          companyWebsite: company.companyWebsite,
+          companyEmail: company.companyEmail,
+          cpName: company.cpName,
+          cpMobileNo: company.cpMobileNo,
+          cpEmail: company.cpEmail,
+          cityMasterID: company.cityMasterID,
+          panNumber: company.panNumber,
+          tanNumber: company.tanNumber,
+          companyDescription: company.companyDescription,
+          ownerName: company.ownerName,
+          ownerFatherName: company.ownerFatherName,
+          cinNumber: company.cinNumber,
+          parentCompanyMasterID: 0,
+          subCompanyRequired: 0,
+          createBy: actorID,
+          createByIp: actor.userIpAddress,
+          status: 1,
+          employeeCodeType: operationalConfiguration.employeeCodeType,
+          employeeCodePattern: operationalConfiguration.employeeCodePattern,
+          expenseDatePicker: operationalConfiguration.expenseDatePicker,
+          tdsdeduction: operationalConfiguration.tdsdeduction,
+          setUpTime: operationalConfiguration.setUpTime,
+        },
+        transaction
+      );
+    }
+
+    const shouldCreateAdmin = !existingAdminUser;
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (
+      (shouldCreateAdmin &&
+        (!firstAdmin ||
+          !String(firstAdmin.firstName || '').trim() ||
+          !String(firstAdmin.lastName || '').trim() ||
+          !String(firstAdmin.userNumber || '').trim() ||
+          typeof firstAdmin.password !== 'string' ||
+          !firstAdmin.password.trim() ||
+          firstAdmin.password.length > 128)) ||
+      (firstAdmin &&
+        firstAdmin.email &&
+        !emailPattern.test(firstAdmin.email)) ||
+      (!isRecovery &&
+        company.companyEmail &&
+        !emailPattern.test(company.companyEmail))
+    ) {
+      const error = new Error(
+        shouldCreateAdmin
+          ? 'Enter the Company Admin name, phone number, and a valid initial password (up to 128 characters).'
+          : 'Enter a valid email address.'
+      );
+      error.statusCode = 400;
+      throw error;
+    }
+    let adminUser = existingAdminUser;
+    if (shouldCreateAdmin) {
+      const phoneNumber = String(firstAdmin.userNumber).trim();
+      const duplicateUser = await UserMaster.findOne({
+        where: { userNumber: phoneNumber, status: 1 },
+        transaction,
+      });
+      if (duplicateUser) {
+        const error = new Error(
+          'A user with this phone number already exists.'
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+      const passwordHash = await bcrypt.hash(firstAdmin.password, 12);
+      adminUser = await UserMaster.create(
+        {
+          firstName: String(firstAdmin.firstName).trim(),
+          middleName: firstAdmin.middleName
+            ? String(firstAdmin.middleName).trim()
+            : null,
+          lastName: String(firstAdmin.lastName).trim(),
+          displayName: [
+            firstAdmin.firstName,
+            firstAdmin.middleName,
+            firstAdmin.lastName,
+          ]
+            .filter(Boolean)
+            .map((part) => String(part).trim())
+            .join(' '),
+          userNumber: phoneNumber,
+          companyMasterId: companyRecord.companyMasterID,
+          password: passwordHash,
+          email: firstAdmin.email ? String(firstAdmin.email).trim() : null,
+          admin: 0,
+          resetpassword: 1,
+          status: 1,
+          createBy: actorID,
+          createByIp: actor.userIpAddress,
+        },
+        { transaction }
+      );
+    }
+
+    await reconcileCompanyRoles({
+      companyMasterID: companyRecord.companyMasterID,
+      productMasterID: product.productMasterID,
+      actor,
+      transaction,
+      formMasterIDs: moduleFormMasterIDs,
+    });
+    const adminRole = await RoleMaster.findOne({
+      where: {
+        companyMasterID: companyRecord.companyMasterID,
+        roleName: 'Admin',
+        roleType: roleType.COMPANY_WISE,
+        companyAccessType: companyAccessType.OWN_COMPANY,
+        status: 1,
+      },
+      transaction,
+    });
+    if (!adminRole) {
+      throw new Error('The Company Admin role could not be created.');
+    }
+    const activeAdminAssignment = await UserRole.findOne({
+      where: {
+        userMasterID: adminUser.userMasterID,
+        roleMasterID: adminRole.roleMasterID,
+        status: 1,
+      },
+      transaction,
+    });
+    if (!activeAdminAssignment) {
+      await UserRole.create(
+        {
+          userMasterID: adminUser.userMasterID,
+          roleMasterID: adminRole.roleMasterID,
+          createBy: actorID,
+          createByIp: actor.userIpAddress,
+        },
+        { hooks: false, transaction }
+      );
+    }
+
+    if (!isRecovery && company.CompanyServiceStatusID) {
+      const stageID = Number(company.CompanyServiceStatusID);
+      const stage = await CompanyServiceStatus.findOne({
+        where: { CompanyServiceStatusID: stageID, status: 1 },
+        transaction,
+      });
+      if (!stage) {
+        const error = new Error('Select a valid active company stage.');
+        error.statusCode = 400;
+        throw error;
+      }
+      await CompanyProgress.create(
+        {
+          companyMasterID: companyRecord.companyMasterID,
+          CompanyServiceStatusID: stageID,
+          createBy: actorID,
+          createByIp: actor.userIpAddress,
+        },
+        { user: actor, transaction }
+      );
+    }
+
+    if (!existingSubscription) {
+      await CompanySubscriptionMaster.create(
+        {
+          companyMasterID: companyRecord.companyMasterID,
+          productMasterID: product.productMasterID,
+          startDate,
+          endDate,
+          totalUser: userLimit,
+          totalTracking: trackingLimit,
+          status: 1,
+          createBy: actorID,
+          createByIp: actor.userIpAddress,
+        },
+        { transaction }
+      );
+    }
+    await AuditLogs.create(
+      {
+        companyMasterID: companyRecord.companyMasterID,
+        operation: existingSubscription ? 'Update' : 'Create',
+        oldValue: null,
+        newValue: {
+          adminUserMasterID: adminUser.userMasterID,
+          productMasterID: product.productMasterID,
+          startDate,
+          endDate,
+          totalUser: userLimit,
+          totalTracking: trackingLimit,
+          recoveredCompany: isRecovery,
+          subscriptionReused: Boolean(existingSubscription),
+        },
+        tableName: 'companyOnboarding',
+        createBy: actorID,
+        createByIp: actor.userIpAddress,
+      },
+      { transaction }
+    );
+
+    await transaction.commit();
+    return res.status(200).json({
+      status: 200,
+      message: isRecovery
+        ? 'Company recovery and activation completed.'
+        : 'Company onboarding completed.',
+      data: {
+        companyMasterID: companyRecord.companyMasterID,
+        userMasterID: adminUser.userMasterID,
+      },
+    });
+  } catch (err) {
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
+    if (err.statusCode && err.statusCode < 500) {
+      return res.status(err.statusCode).json({
+        status: err.statusCode,
+        message: err.message,
+      });
+    }
+    return next(err);
   }
 };
 
@@ -1686,59 +2508,100 @@ exports.postDeleteCompanyById = async (req, res, next) => {
  * @param {id} companyMasterID  to status change
  */
 exports.poststatuschange = async (req, res, next) => {
+  let transaction;
   try {
-    let { companyMasterID, status } = await req.body;
-    let delete_status;
-    if (status == '1') {
-      delete_status = await companyMasters.update(
+    const actor = req.userDetails;
+    const actorID = Number(actor && actor.userMasterId);
+    if (
+      Number(actor && actor.admin) !== 2 ||
+      !Number.isSafeInteger(actorID) ||
+      actorID <= 0
+    ) {
+      return res.status(403).json({
+        status: 403,
+        message: 'Platform Super Admin access is required.',
+      });
+    }
+
+    const companyMasterID = Number(req.body && req.body.companyMasterID);
+    const requestedStatus = String(req.body && req.body.status);
+    if (!Number.isSafeInteger(companyMasterID) || companyMasterID <= 0) {
+      return res.status(400).json({
+        status: 400,
+        message: 'A valid company ID is required.',
+      });
+    }
+    if (!['0', '1'].includes(requestedStatus)) {
+      return res.status(400).json({
+        status: 400,
+        message: 'Company status must be active (1) or inactive (0).',
+      });
+    }
+
+    transaction = await sequelize.transaction();
+    const company = await companyMasters.findOne({
+      where: { companyMasterID, status: [0, 1] },
+      attributes: ['companyMasterID', 'companyName', 'status'],
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    if (!company) {
+      await transaction.rollback();
+      return res.status(404).json({
+        status: 404,
+        message: 'Company was not found.',
+      });
+    }
+
+    const previousStatus = Number(company.status);
+    const nextStatus = Number(requestedStatus);
+    if (previousStatus !== nextStatus) {
+      const [updatedCount] = await companyMasters.update(
         {
-          status: '1',
+          status: nextStatus,
+          updateBy: actorID,
+          updateByIp: actor.userIpAddress,
         },
         {
-          where: { companyMasterID: companyMasterID, status: ['1', '0'] },
+          where: { companyMasterID, status: previousStatus },
+          transaction,
         }
       );
-    } else {
-      let data = await UserMaster.findOne({
-        where: {
-          companyMasterId: companyMasterID,
-          status: ['1', '0'],
-        },
-      });
-
-      if (data) {
-        return res.status(200).json({
-          status: 401,
-          message:
-            'You can not deactivate this Company. Already assigned to employees.',
-        });
-      } else {
-        delete_status = await companyMasters.update(
-          {
-            status: '0',
-          },
-          {
-            where: { companyMasterID: companyMasterID, status: ['1', '0'] },
-          }
-        );
+      if (updatedCount !== 1) {
+        const error = new Error('Company status could not be updated.');
+        error.statusCode = 409;
+        throw error;
       }
+      await AuditLogs.create(
+        {
+          companyMasterID,
+          operation: 'Update',
+          oldValue: { status: previousStatus },
+          newValue: { status: nextStatus },
+          tableName: 'companyMaster',
+          createBy: actorID,
+          createByIp: actor.userIpAddress,
+        },
+        { transaction }
+      );
     }
-
-    if (delete_status != 0) {
-      res.status(200).json({
-        status: 200,
-        message: message.usermessage.companydelete,
-        data: {},
-      });
-    } else {
-      res.status(200).json({
-        status: 200,
-        message: message.usermessage.deletedrecord,
-        data: {},
-      });
-    }
+    await transaction.commit();
+    return res.status(200).json({
+      status: 200,
+      message: `Company ${nextStatus === 1 ? 'activated' : 'deactivated'} successfully.`,
+      data: { companyMasterID, status: nextStatus },
+    });
   } catch (err) {
-    next(err);
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
+    if (err.statusCode && err.statusCode < 500) {
+      return res.status(err.statusCode).json({
+        status: err.statusCode,
+        message: err.message,
+      });
+    }
+    return next(err);
   }
 };
 

@@ -44,6 +44,7 @@ const restoreModules = [
     },
   }),
   replaceModule('../controllers/subscription.controller', controller),
+  replaceModule('../controllers/subscriptionMutations.controller', controller),
   replaceModule('../middleware/verifyChildParent', {
     verifyChildParent(_req, _res, next) {
       return next();

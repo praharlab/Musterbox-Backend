@@ -45,6 +45,7 @@ const EmployeeAttendancePolicy = require('../models/employeeAttendancePolicy');
 const AttendancePolicy = require('../models/attendancePolicy');
 const CustomizeProfile = require('../models/customizeProfile');
 const { customizeProfileFields } = require('../utils/dbUtils');
+const { getTenantMenuPermissions } = require('../utils/tenantMenuPermissions');
 const axios = require('axios');
 // import { admin } from "../config/firebase";
 
@@ -1313,15 +1314,20 @@ exports.dashboardcheck = async (req, res, next) => {
               subscription_master.endDate > date
             ) {
               if (user1.status == '1') {
-                const appversion = await AppVersion.findOne({
-                  where: {
-                    deviceType: deviceType,
-                  },
-                });
+                const appversion =
+                  deviceType === 'web'
+                    ? null
+                    : await AppVersion.findOne({
+                        where: {
+                          deviceType: deviceType,
+                        },
+                      });
 
                 if (
-                  appversion.appVersion == appVersion ||
-                  appversion.appVersion == ''
+                  deviceType === 'web' ||
+                  (appversion &&
+                    (appversion.appVersion == appVersion ||
+                      appversion.appVersion == ''))
                 ) {
                   const trackingpermission = await UserTracking.findOne({
                     where: {
@@ -1463,15 +1469,20 @@ exports.dashboardcheck = async (req, res, next) => {
               subscription_master.endDate > date
             ) {
               if (user1.status == '1') {
-                const appversion = await AppVersion.findOne({
-                  where: {
-                    deviceType: deviceType,
-                  },
-                });
+                const appversion =
+                  deviceType === 'web'
+                    ? null
+                    : await AppVersion.findOne({
+                        where: {
+                          deviceType: deviceType,
+                        },
+                      });
 
                 if (
-                  appversion.appVersion == appVersion ||
-                  appversion.appVersion == ''
+                  deviceType === 'web' ||
+                  (appversion &&
+                    (appversion.appVersion == appVersion ||
+                      appversion.appVersion == ''))
                 ) {
                   const trackingpermission = await UserTracking.findOne({
                     where: {
@@ -1798,79 +1809,32 @@ exports.birthday1 = async (req, res, next) => {
   }
 };
 
-exports.finalcheckpermission = async (req, res) => {
+exports.finalcheckpermission = async (req, res, next) => {
   try {
-    const { userMasterID } = req.body;
-
-    const userRole = await UserRole.findOne({
-      where: {
-        userMasterID,
-      },
-    });
-
-    if (!userRole)
-      return res.status(200).json({
-        status: 401,
-        message: 'User Role not found!',
+    const userDetails = req.userDetails;
+    if (!userDetails || Number(userDetails.admin) === 2) {
+      return res.status(403).json({
+        status: 403,
+        message: 'Tenant menu permissions are not available to this account.',
       });
-
-    const forms = await FormMaster.findAll();
-
-    const userRights = await RolePermission.findAll({
-      where: {
-        // userMasterID: userMasterID,
-        roleMasterID: userRole.roleMasterID,
-        formMasterID: forms.map((form) => form.formMasterID),
-      },
-      include: [
-        {
-          model: FormMaster,
-          attributes: ['formName'],
-        },
-        {
-          model: operation,
-          attributes: ['operationName'],
-        },
-      ],
-    });
-
-    let formNamesToFind = forms
-      .filter((form) => {
-        const userRight = userRights.find(
-          (userRight) => userRight.formMasterID === form.formMasterID
-        );
-        return userRight !== undefined;
-      })
-      .map((form) => ({
-        formName: form.formName,
-        formMasterID: form.formMasterID,
-      }));
-
-    const result = formNamesToFind.map((formData) => {
-      const operationName = userRights
-        .filter(
-          (userRight) => userRight.formMaster.formName === formData.formName
-        )
-        .map((userRight) => userRight.operation.operationName);
-
-      return {
-        ...formData,
-        operationName,
-      };
-    });
-
-    formNamesToFind = formNamesToFind.map((form) => form.formName);
-
+    }
+    const result = await getTenantMenuPermissions(
+      userDetails.userMasterId,
+      userDetails.companyMasterId
+    );
+    const formNamesToFind = result.map((form) => form.formName);
     return res.json({
       status: 200,
-      message: message.usermessage.userrightget,
+      message: result.length
+        ? message.usermessage.userrightget
+        : 'No active menu permissions are assigned to this tenant role.',
       master: formNamesToFind,
       data3: formNamesToFind.length,
       data: result,
       resultlength: result.length,
     });
   } catch (e) {
-    res.json({ status: 500, message: e.message });
+    return next(e);
   }
 };
 

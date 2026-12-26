@@ -282,6 +282,7 @@ test('company provisioning routes follow the platform allowlist', async () => {
   const allowedEndpoints = new Set([
     '/v1/add',
     '/v1/getalldata',
+    '/v1/statuschange',
     '/v1/search',
     '/v2/getalldata',
   ]);
@@ -332,6 +333,15 @@ test('company provisioning routes follow the platform allowlist', async () => {
       endpoint
     );
   }
+});
+
+test('company status change rejects unauthenticated requests', async () => {
+  const response = await fetch(`${baseUrl}/companymaster/v1/statuschange`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ companyMasterID: 100, status: '0' }),
+  });
+  assert.equal(response.status, 403);
 });
 
 test('Platform Super Admin cannot update existing company records', async () => {
