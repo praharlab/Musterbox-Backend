@@ -166,7 +166,7 @@ test('authorization configuration routes apply the Company Admin gate first', ()
       return fakeController;
     return originalLoad.call(this, request, parent, isMain);
   };
-  const router = require('../routes/authorizationDetails.router');
+const router = require('../routes/AuthorizationDetails.router');
   Module._load = originalLoad;
 
   assert.equal(router.stack[0].handle.name, 'requireCompanyAdminRole');
