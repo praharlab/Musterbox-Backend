@@ -122,7 +122,7 @@ router.get(
 );
 router.post(
   '/v1/getCompanyTree',
-  requirePlatformSuperAdmin,
+  requireCompanyMasterReadAccess,
   companyMasterController.getCompanyTree
 );
 

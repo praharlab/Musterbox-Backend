@@ -4615,7 +4615,26 @@ exports.getCompanySubscriptionPlanAnalyticsDataProductWise = async (
 
 exports.getCompanyTree = async (req, res, next) => {
   try {
-    const { companyMasterID } = await req.body;
+    const isPlatformSuperAdmin =
+      Number(req.userDetails && req.userDetails.admin) === 2;
+    const companyMasterID = isPlatformSuperAdmin
+      ? req.body.companyMasterID
+      : Number(req.userDetails && req.userDetails.companyMasterId);
+
+    if (!isPlatformSuperAdmin) {
+      if (!Number.isSafeInteger(companyMasterID) || companyMasterID <= 0) {
+        return res.status(403).json({ msg: 'Authorization Denied!' });
+      }
+
+      const company = await companyMasters.findOne({
+        where: { companyMasterID, status: 1 },
+        raw: true,
+      });
+      if (!company) {
+        return res.status(404).json({ msg: 'Company not found' });
+      }
+      return res.status(200).json({ status: 200, data: [company] });
+    }
 
     const currCompany = await companyMasters.findOne({
       where: { companyMasterID: companyMasterID, status: 1 },

@@ -3,6 +3,7 @@ const platformProvisioningRoutes = [
   ['POST', '/companymaster/v1/onboard'],
   ['POST', '/companymaster/v1/add'],
   ['POST', '/companymaster/v1/getalldata'],
+  ['POST', '/companymaster/v1/getCompanyTree'],
   ['POST', '/companymaster/v1/statuschange'],
   ['POST', '/companymaster/v1/search'],
   ['POST', '/companymaster/v2/getalldata'],
